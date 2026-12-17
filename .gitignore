@@ -1,0 +1,29 @@
+# Python & virtual environments
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# macOS
+.DS_Store
+._*
+.AppleDouble
+.LSOverride
+
+# Secrets, local env, logs & editors
+.env
+.env.*
+*.log
+.vscode/
+.idea/
+*.swp
+*.swo

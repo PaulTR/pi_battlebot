@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pc-radio"
+version = "0.1.0"
+description = "Safe Raspberry Pi Zero W -> FlySky FS-i6 Trainer PPM controller for AFHDS 2A combat robots (Turnabot Malenki-HV)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+pi = ["pigpio>=1.78"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+pc-radio = "pc_radio.frontends.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

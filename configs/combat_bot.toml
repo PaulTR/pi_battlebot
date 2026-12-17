@@ -1,0 +1,86 @@
+# Turnabot Malenki-HV Combat Robot Profile (Path 1: Pi Zero W -> FS-i6 Trainer PPM)
+#
+# Physical wiring (Pi Zero W -> FS-i6 rear 4-pin Mini-DIN / S-Video socket):
+#   Pi GPIO 18 (Pin 12) --[360 Ohm]--> PPM_IN (verified BLACK wire on your cable)
+#   Pi GND     (Pin 39) -------------> Mini-DIN Outer Metal Shield (bare GND wire)
+
+[robot]
+name = "malenki-hv-combat-bot"
+
+[ppm]
+gpio = 18                 # BCM GPIO 18 (Physical Pin 12)
+channel_count = 6         # 6-ch CPPM frame (stock FS-i6 Trainer Mode forwards CH1-CH4)
+frame_length_us = 20000   # 20.0 ms exact factory FS-i6 frame period (50.0 Hz)
+pulse_length_us = 400     # 400 us LOW separator pulse (captured from your FS-i6 PPM_OUT)
+positive_polarity = false # NEGATIVE polarity (idle HIGH 3.3V, 400 us LOW pulses)
+burst_frames = 2          # Finite DMA burst (~40 ms): auto-cuts <=80 ms if Python crashes!
+tx_rate_hz = 50.0         # Control loop refresh cadence (20 ms)
+
+[safety]
+neutral_tolerance = 0.05  # Max stick deflection allowed when arming
+throttle_deadman_s = 0.18 # Short 180 ms throttle pulse per tap for nimble battlebot control
+steering_deadman_s = 0.12 # Crisp 120 ms steering pulse per tap for tight turns
+max_throttle_scale = 1.0  # Hard cap on CH2 throttle (adjust live in teleop with - / +)
+max_steering_scale = 1.0  # Hard cap on CH1 steering (adjust live in teleop with , / .)
+max_weapon_scale = 1.0    # Hard cap on CH3 weapon (adjust live with [ / ])
+
+# CH1: Steering (Left/Right) - bipolar [-1.0 .. +1.0], neutral 1500 us
+[channels.steering]
+index = 1
+mode = "bipolar"
+min_us = 1000
+center_us = 1500
+max_us = 2000
+safe_us = 1500
+deadband = 0.03
+reverse = false
+slew_us_per_s = 0.0       # 0 = instant response; set e.g. 2500.0 for smoother ramping
+
+# CH2: Throttle (Forward/Backward) - bipolar [-1.0 .. +1.0], neutral 1500 us
+[channels.throttle]
+index = 2
+mode = "bipolar"
+min_us = 1000
+center_us = 1500
+max_us = 2000
+safe_us = 1500
+deadband = 0.03
+reverse = false
+slew_us_per_s = 0.0
+
+# CH3: Weapon - unipolar [0.0 .. 1.0], -100% (1000 us) is COMPLETELY OFF!
+[channels.weapon]
+index = 3
+mode = "unipolar"
+min_us = 1000
+center_us = 1500
+max_us = 2000
+safe_us = 1000            # -100% completely OFF
+deadband = 0.0
+reverse = false
+slew_us_per_s = 2000.0    # Smooth 0.5 s spin-up; disarm/E-stop ALWAYS cuts instantaneously to 1000 us!
+
+# CH4-CH6: Unused / held steady at safe neutral (do NOT toggle CH5 at boot -> Malenki config mode!)
+[channels.aux4]
+index = 4
+mode = "bipolar"
+min_us = 1000
+center_us = 1500
+max_us = 2000
+safe_us = 1500
+
+[channels.aux5]
+index = 5
+mode = "bipolar"
+min_us = 1000
+center_us = 1500
+max_us = 2000
+safe_us = 1500
+
+[channels.aux6]
+index = 6
+mode = "bipolar"
+min_us = 1000
+center_us = 1500
+max_us = 2000
+safe_us = 1500
