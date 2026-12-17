@@ -4,15 +4,19 @@ This guide documents the complete, bench-verified hardware wiring, FlySky FS-i6 
 
 ---
 
-## 1. Hardware Overview & Parts Used
+## 1. Bill of Materials (BoM)
 
-| Component | Exact Model / Spec | Role |
-| :--- | :--- | :--- |
-| **Robot Board** | **Turnabot Malenki-HV** (AFHDS 2A) | Integrated receiver + drive ESCs (CH1/CH2) + weapon (CH3, `-100%` = OFF) |
-| **Transmitter** | **FlySky FS-i6** *(classic black button model)* | Receives 3.3 V PPM on rear Trainer port and broadcasts AFHDS 2A; **`SwD`** acts as instant physical override *(Note: the white touchscreen `FS-i6S` lacks Trainer `PPM_IN` in stock firmware)* |
-| **Bridge / Controller** | **Raspberry Pi Zero W** + 8 GB microSD | Runs Raspberry Pi OS Lite (32-bit), `pigpiod` DMA PPM generator, and `pc-radio` |
-| **Trainer Cable** | Cut male-to-male **4-pin Mini-DIN (S-Video)** cable | Connects Pi GPIO + GND to the FS-i6 rear Trainer port |
-| **Protection Resistor** | **360 Ω** *(Orange–Blue–Brown; any 220 Ω–1 kΩ works)* | Series current-limiting protection between Pi GPIO 18 and FS-i6 `PPM_IN` |
+| Qty | Component | Exact Model / Source | Role & Notes |
+| :---: | :--- | :--- | :--- |
+| 1 | **S-Video Trainer Cable** | 4-pin Mini-DIN male-to-male S-Video cable — [Amazon (`B0DXPJD6SW`)](https://www.amazon.com/dp/B0DXPJD6SW) | Verified wired outer metal shield (`GND`) isolated from all 4 inner pins; cutting in half yields 2 pigtails |
+| 1 | **Protection Resistor** | **360 Ω** 1/4 W *(Orange–Blue–Brown; any 220 Ω–1 kΩ works)* | Series current-limiting protection between Pi GPIO 18 and FS-i6 `PPM_IN` |
+| 1 | **Single-Board Computer** | **Raspberry Pi Zero W** *(with soldered 40-pin GPIO header + 5 V micro-USB power supply)* | Runs Raspberry Pi OS Lite (32-bit), `pigpiod` DMA PPM generator, and `pc-radio` |
+| 1 | **microSD Card** | **8 GB+** microSD card | Holds Raspberry Pi OS Lite (~2.5 GB used) + `pc-radio` |
+| 1 | **Transmitter** | **FlySky FS-i6** *(classic black button model, with 4× AA batteries)* | Accepts 3.3 V PPM on rear Trainer port and broadcasts AFHDS 2A; **`SwD`** acts as instant physical override *(Note: the white touchscreen `FS-i6S` lacks Trainer `PPM_IN` in stock firmware)* |
+| 1 | **Robot Receiver / ESC** | [Turnabot Malenki-HV](https://www.turnabot.com/shop/electronics-4/malenki-hv-47) *(AFHDS 2A)* | Integrated combat robot receiver + dual brushed drive ESCs (CH1/CH2) + weapon (CH3, `-100%` = OFF) |
+| 1 set | **Jumper Wires / Breadboard** | Female-to-male DuPont jumper wires *(or solder + heatshrink)* + electrical tape | Connects Pi Pin 12 & Pin 39 cleanly and insulates the 3 unused cable wires |
+
+*(Optional bench tool: a basic digital multimeter in `Ω` mode is strongly recommended to verify shield continuity and map wire colors before powering on.)*
 
 ---
 
