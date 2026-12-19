@@ -1,19 +1,60 @@
 #!/usr/bin/env bash
-# Setup script for Raspberry Pi Zero W (Raspberry Pi OS Bookworm/Bullseye/Trixie)
-# Installs pigpio daemon, creates a Python venv, and installs pc-radio.
+# Setup script for Raspberry Pi (Zero W / 3B / 4) on Raspberry Pi OS Bookworm or Trixie.
+# Installs pigpio (via apt on Bookworm, or builds v79 from source on Debian 13 Trixie),
+# installs fswebcam for USB camera snapshots, creates .venv, and installs pc-radio.
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-echo "==> Updating apt and installing pigpio + python3-venv..."
+echo "==> Updating apt and installing base packages..."
 sudo apt-get update
-sudo apt-get install -y pigpio python3-pigpio python3-venv
+sudo apt-get install -y python3-venv python3-full fswebcam
+
+if apt-cache show pigpio >/dev/null 2>&1; then
+    echo "==> Installing pigpio from apt..."
+    sudo apt-get install -y pigpio python3-pigpio
+else
+    echo "==> pigpio apt package not available (Debian 13 Trixie) — building pigpio v79 from source..."
+    sudo apt-get install -y build-essential wget python3-setuptools
+    BUILD_DIR="$(mktemp -d)"
+    trap 'rm -rf "${BUILD_DIR}"' EXIT
+    wget -qO "${BUILD_DIR}/pigpio.tar.gz" "https://github.com/joan2937/pigpio/archive/refs/tags/v79.tar.gz"
+    tar -xzf "${BUILD_DIR}/pigpio.tar.gz" -C "${BUILD_DIR}"
+    pushd "${BUILD_DIR}/pigpio-79" >/dev/null
+    make -j"$(nproc)"
+    sudo make install || {
+        # Fallback if Python 3.13 setup.py install errors: install C daemon + libs directly
+        sudo install -m 0755 pigpiod pigs pig2vcd /usr/local/bin/
+        sudo cp -P libpigpio*.so* /usr/local/lib/
+        sudo install -m 0644 pigpio.h pigpiod_if.h pigpiod_if2.h /usr/local/include/
+    }
+    sudo ldconfig
+    popd >/dev/null
+
+    echo "==> Creating systemd service for pigpiod..."
+    sudo tee /etc/systemd/system/pigpiod.service >/dev/null <<'UNIT'
+[Unit]
+Description=Daemon required to control GPIO pins via pigpio
+After=network.target
+
+[Service]
+Type=forking
+ExecStart=/usr/local/bin/pigpiod -l
+ExecStop=/bin/systemctl kill pigpiod
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    sudo systemctl daemon-reload
+fi
 
 echo "==> Enabling and starting pigpiod daemon..."
 sudo systemctl enable --now pigpiod
 
 echo "==> Creating Python virtual environment at ${REPO_DIR}/.venv..."
 python3 -m venv --system-site-packages "${REPO_DIR}/.venv"
+# shellcheck disable=SC1091
 source "${REPO_DIR}/.venv/bin/activate"
 
 echo "==> Installing pc-radio..."
@@ -24,8 +65,5 @@ echo "==> Verifying pigpiod connectivity..."
 pc-radio check-pi
 
 echo ""
-echo "Setup complete! Next steps:"
-echo "  1. Wire Pi GPIO 18 (Pin 12) --[330 Ohm]--> FS-i6 rear Mini-DIN Pin 2 (PPM_IN, Top-Right)"
-echo "  2. Wire Pi GND     (Pin 14) -------------> FS-i6 rear Mini-DIN Outer Metal Shield (GND)"
-echo "  3. On FS-i6: System Setup -> Trainer mode -> ON (assign e.g. SwD)"
-echo "  4. KEEP ROBOT POWERED OFF and run: source .venv/bin/activate && pc-radio bench-test --channel steering"
+echo "Setup complete! Activate the environment anytime with:"
+echo "  source ${REPO_DIR}/.venv/bin/activate"
