@@ -18,7 +18,7 @@ else
     echo "==> No apt candidate for pigpio (Debian 13 Trixie) — building pigpio v79 from source..."
     sudo apt-get install -y build-essential wget python3-setuptools
     BUILD_DIR="$(mktemp -d)"
-    trap 'rm -rf "${BUILD_DIR}"' EXIT
+    trap 'sudo rm -rf "${BUILD_DIR}"' EXIT
     wget -qO "${BUILD_DIR}/pigpio.tar.gz" "https://github.com/joan2937/pigpio/archive/refs/tags/v79.tar.gz"
     tar -xzf "${BUILD_DIR}/pigpio.tar.gz" -C "${BUILD_DIR}"
     pushd "${BUILD_DIR}/pigpio-79" >/dev/null

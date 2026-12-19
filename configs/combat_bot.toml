@@ -24,6 +24,15 @@ max_throttle_scale = 1.0  # Hard cap on CH2 throttle (adjust live in teleop with
 max_steering_scale = 1.0  # Hard cap on CH1 steering (adjust live in teleop with , / .)
 max_weapon_scale = 1.0    # Hard cap on CH3 weapon (adjust live with [ / ])
 
+[camera]
+device = "/dev/video0"
+width = 640
+height = 480
+palette = "YUYV"          # Bypasses fswebcam MJPEG decoder black-frame bug
+skip_frames = 20          # Lets auto-exposure settle before capturing
+brightness = -15          # Tames overexposure on bright indoor carpet
+power_line_frequency = 2  # 2 = 60 Hz (US), 1 = 50 Hz
+
 # CH1: Steering (Left/Right) - bipolar [-1.0 .. +1.0], neutral 1500 us
 [channels.steering]
 index = 1

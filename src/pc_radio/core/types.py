@@ -123,6 +123,25 @@ class SafetyConfig:
 
 
 @dataclass(frozen=True)
+class CameraConfig:
+    """USB UVC webcam capture settings (verified YUYV defaults for Pi 3B)."""
+
+    device: str = "/dev/video0"
+    width: int = 640
+    height: int = 480
+    palette: str = "YUYV"
+    skip_frames: int = 20
+    brightness: int = -15
+    power_line_frequency: int = 2  # 2 = 60 Hz (US), 1 = 50 Hz, 0 = disabled
+
+    def validate(self) -> None:
+        if self.width <= 0 or self.height <= 0:
+            raise ValueError(f"Invalid camera resolution {self.width}x{self.height}")
+        if self.skip_frames < 0:
+            raise ValueError("skip_frames must be >= 0")
+
+
+@dataclass(frozen=True)
 class RobotConfig:
     """Complete validated configuration for a robot."""
 
@@ -130,10 +149,12 @@ class RobotConfig:
     ppm: PPMConfig
     safety: SafetyConfig
     channels: dict[str, ChannelConfig] = field(default_factory=dict)
+    camera: CameraConfig = field(default_factory=CameraConfig)
 
     def validate(self) -> None:
         self.ppm.validate()
         self.safety.validate()
+        self.camera.validate()
         seen_indices: dict[int, str] = {}
         for name, ch in self.channels.items():
             ch.validate(self.ppm.channel_count)

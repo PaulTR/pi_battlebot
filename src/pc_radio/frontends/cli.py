@@ -1,14 +1,21 @@
-"""Command-line interface for pc-radio."""
+"""Command-line interface for pc-radio (teleop, bench-test, AI daemon, camera snap, bounded moves)."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import time
 from pathlib import Path
 
 from pc_radio.core.config import load_robot_config
 from pc_radio.frontends.api import BackendName, CombatRobotController
+from pc_radio.frontends.camera import DEFAULT_SNAP_PATH, snap_camera
+from pc_radio.frontends.daemon import (
+    DEFAULT_SOCKET_PATH,
+    RadioDaemonServer,
+    send_daemon_command,
+)
 from pc_radio.frontends.teleop import run_ssh_teleop
 
 
@@ -27,6 +34,11 @@ def _cmd_show_config(config_path: Path | None) -> int:
         f"max_throttle_scale={cfg.safety.max_throttle_scale}, "
         f"max_steering_scale={cfg.safety.max_steering_scale}, "
         f"max_weapon_scale={cfg.safety.max_weapon_scale}"
+    )
+    print(
+        f"Camera: device={cfg.camera.device}, {cfg.camera.width}x{cfg.camera.height} "
+        f"{cfg.camera.palette}, skip={cfg.camera.skip_frames}, "
+        f"brightness={cfg.camera.brightness}, power_line_freq={cfg.camera.power_line_frequency}"
     )
     print("Channels:")
     for ch in sorted(cfg.channels.values(), key=lambda c: c.index):
@@ -98,10 +110,79 @@ def _cmd_bench_test(
     return 0
 
 
+def _cmd_snap(
+    config_path: Path | None,
+    out_path: Path,
+    brightness: int | None,
+    skip_frames: int | None,
+) -> int:
+    cfg = load_robot_config(config_path)
+    result = snap_camera(
+        out_path=out_path,
+        camera=cfg.camera,
+        brightness=brightness,
+        skip_frames=skip_frames,
+    )
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "path": str(result.path),
+                "size_bytes": result.size_bytes,
+                "elapsed_ms": result.elapsed_ms,
+            }
+        )
+    )
+    return 0
+
+
+def _cmd_daemon(
+    config_path: Path | None,
+    backend: BackendName,
+    socket_path: Path,
+    arm_drive: bool,
+    allow_weapon: bool,
+    max_move_s: float,
+    max_weapon_s: float,
+    settle_s: float,
+) -> int:
+    cfg = load_robot_config(config_path)
+    controller = CombatRobotController(
+        config=cfg, backend=backend, install_signal_handlers=False
+    )
+    daemon = RadioDaemonServer(
+        controller=controller,
+        socket_path=socket_path,
+        arm_drive_on_start=arm_drive,
+        allow_weapon=allow_weapon,
+        max_move_s=max_move_s,
+        max_weapon_s=max_weapon_s,
+        settle_s=settle_s,
+    )
+    weapon_note = "ALLOWED (bounded)" if allow_weapon else "HARD-LOCKED OFF (CH3=1000us)"
+    drive_note = "ARMED" if arm_drive else "DISARMED (run `pc-radio arm` to enable)"
+    print(f"pc-radio daemon listening on {socket_path}")
+    print(f"  Backend: {backend} | Drive: {drive_note} | Weapon: {weapon_note}")
+    print(f"  Max burst: move <= {max_move_s:.2f}s | settle={settle_s:.2f}s")
+    print("  Press Ctrl-C (or flip FS-i6 SwD UP) anytime to stop safely.")
+    daemon.serve_forever()
+    print("pc-radio daemon stopped cleanly (safe neutral flushed).")
+    return 0
+
+
+def _cmd_daemon_rpc(
+    payload: dict[str, object],
+    socket_path: Path,
+    timeout_s: float = 10.0,
+) -> tuple[int, dict[str, object]]:
+    resp = send_daemon_command(payload, socket_path=socket_path, timeout_s=timeout_s)
+    return (0 if resp.get("ok") else 1), resp
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pc-radio",
-        description="Raspberry Pi Zero W -> FlySky FS-i6 Trainer PPM combat robot controller",
+        description="Raspberry Pi -> FlySky FS-i6 Trainer PPM battlebot controller (Teleop & AI)",
     )
     parser.add_argument(
         "-c",
@@ -110,11 +191,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Path to robot TOML config (default: configs/combat_bot.toml)",
     )
+    parser.add_argument(
+        "--socket",
+        type=Path,
+        default=DEFAULT_SOCKET_PATH,
+        help=f"Unix socket path for daemon commands (default: {DEFAULT_SOCKET_PATH})",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("show-config", help="Print validated robot channel and safety configuration")
+    sub.add_parser("show-config", help="Print validated robot channel, safety, and camera config")
 
-    p_check = sub.add_parser("check-pi", help="Verify pigpiod daemon and GPIO readiness on Pi Zero W")
+    p_check = sub.add_parser("check-pi", help="Verify pigpiod daemon and GPIO readiness on Pi")
     p_check.add_argument("--gpio", type=int, default=18, help="BCM GPIO pin (default: 18)")
 
     p_teleop = sub.add_parser("teleop", help="Launch interactive SSH terminal teleop")
@@ -129,24 +216,101 @@ def build_parser() -> argparse.ArgumentParser:
         "bench-test",
         help="Sweep a single channel to verify FS-i6 LCD Display (KEEP ROBOT POWERED OFF!)",
     )
+    p_bench.add_argument("--backend", choices=("pigpio", "mock"), default="pigpio")
     p_bench.add_argument(
-        "--backend",
-        choices=("pigpio", "mock"),
-        default="pigpio",
-        help="Transmitter backend",
+        "--channel", choices=("steering", "throttle", "weapon"), default="steering"
     )
-    p_bench.add_argument(
-        "--channel",
-        choices=("steering", "throttle", "weapon"),
-        default="steering",
-        help="Channel to sweep",
+    p_bench.add_argument("--step-seconds", type=float, default=0.75)
+
+    p_snap = sub.add_parser("snap", help="Capture a USB webcam JPEG frame for AI vision")
+    p_snap.add_argument(
+        "output",
+        nargs="?",
+        type=Path,
+        default=DEFAULT_SNAP_PATH,
+        help=f"Output JPEG path (default: {DEFAULT_SNAP_PATH})",
     )
-    p_bench.add_argument(
-        "--step-seconds",
+    p_snap.add_argument("--brightness", type=int, default=None, help="Override V4L2 brightness")
+    p_snap.add_argument("--skip", type=int, default=None, help="Override warmup skip frames")
+
+    p_daemon = sub.add_parser(
+        "daemon",
+        help="Run background 50 Hz PPM safety daemon for AI agent control (`move`, `stop`, `status`)",
+    )
+    p_daemon.add_argument("--backend", choices=("pigpio", "mock"), default="pigpio")
+    p_daemon.add_argument(
+        "--arm-drive",
+        action="store_true",
+        help="Arm drive immediately on startup (weapon still stays locked OFF)",
+    )
+    p_daemon.add_argument(
+        "--allow-weapon",
+        action="store_true",
+        help="Allow bounded `pc-radio weapon` bursts (default: HARD-LOCKED OFF)",
+    )
+    p_daemon.add_argument(
+        "--max-move-s",
         type=float,
-        default=0.75,
-        help="Seconds to hold each sweep step",
+        default=1.5,
+        help="Hard ceiling in seconds for any single `move` burst (default: 1.5)",
     )
+    p_daemon.add_argument(
+        "--max-weapon-s",
+        type=float,
+        default=1.5,
+        help="Hard ceiling in seconds for any single `weapon` burst (default: 1.5)",
+    )
+    p_daemon.add_argument(
+        "--settle-s",
+        type=float,
+        default=0.15,
+        help="Post-move settle wait before returning so snapshots are sharp (default: 0.15)",
+    )
+
+    p_move = sub.add_parser(
+        "move",
+        help="Execute one bounded drive burst via the running daemon and auto-stop to neutral",
+    )
+    p_move.add_argument(
+        "--throttle",
+        type=float,
+        default=0.0,
+        help="Forward (+1.0) to Reverse (-1.0), 0.0 = stop",
+    )
+    p_move.add_argument(
+        "--steering",
+        type=float,
+        default=0.0,
+        help="Right (+1.0) to Left (-1.0), 0.0 = straight",
+    )
+    p_move.add_argument(
+        "--seconds",
+        type=float,
+        default=0.25,
+        help="Burst duration in seconds (clamped by daemon --max-move-s, default: 0.25)",
+    )
+    p_move.add_argument(
+        "--snap",
+        nargs="?",
+        const=DEFAULT_SNAP_PATH,
+        default=None,
+        type=Path,
+        help="Capture a fresh JPEG immediately after stopping (default path: /tmp/battlebot_view.jpg)",
+    )
+
+    p_weapon = sub.add_parser(
+        "weapon",
+        help="Execute one bounded weapon burst (only if daemon started with --allow-weapon)",
+    )
+    p_weapon.add_argument("--level", type=float, required=True, help="Weapon power [0.0 .. 1.0]")
+    p_weapon.add_argument("--seconds", type=float, default=0.5, help="Burst duration in seconds")
+
+    sub.add_parser("stop", help="Instant latched E-STOP on the running daemon")
+    sub.add_parser("arm", help="Arm drive on the running daemon (weapon stays locked OFF)")
+    sub.add_parser("disarm", help="Disarm drive & weapon on the running daemon")
+    sub.add_parser("reset-estop", help="Clear latched E-STOP -> DISARMED on the running daemon")
+    sub.add_parser("status", help="Print JSON status from the running daemon")
+
     return parser
 
 
@@ -169,6 +333,53 @@ def main(argv: list[str] | None = None) -> int:
             channel=args.channel,
             duration_s=args.step_seconds,
         )
+    if args.command == "snap":
+        return _cmd_snap(args.config, args.output, args.brightness, args.skip)
+    if args.command == "daemon":
+        return _cmd_daemon(
+            config_path=args.config,
+            backend=args.backend,
+            socket_path=args.socket,
+            arm_drive=args.arm_drive,
+            allow_weapon=args.allow_weapon,
+            max_move_s=args.max_move_s,
+            max_weapon_s=args.max_weapon_s,
+            settle_s=args.settle_s,
+        )
+    if args.command == "move":
+        code, resp = _cmd_daemon_rpc(
+            {
+                "cmd": "move",
+                "throttle": args.throttle,
+                "steering": args.steering,
+                "seconds": args.seconds,
+            },
+            socket_path=args.socket,
+            timeout_s=max(10.0, args.seconds + 5.0),
+        )
+        if code == 0 and args.snap is not None:
+            cfg = load_robot_config(args.config)
+            snap_res = snap_camera(out_path=args.snap, camera=cfg.camera)
+            resp["snapshot"] = {
+                "path": str(snap_res.path),
+                "size_bytes": snap_res.size_bytes,
+                "elapsed_ms": snap_res.elapsed_ms,
+            }
+        print(json.dumps(resp))
+        return code
+    if args.command == "weapon":
+        code, resp = _cmd_daemon_rpc(
+            {"cmd": "weapon", "level": args.level, "seconds": args.seconds},
+            socket_path=args.socket,
+            timeout_s=max(10.0, args.seconds + 5.0),
+        )
+        print(json.dumps(resp))
+        return code
+    if args.command in ("stop", "arm", "disarm", "status", "reset-estop"):
+        rpc_cmd = "reset_estop" if args.command == "reset-estop" else args.command
+        code, resp = _cmd_daemon_rpc({"cmd": rpc_cmd}, socket_path=args.socket)
+        print(json.dumps(resp))
+        return code
     return 1
 
 

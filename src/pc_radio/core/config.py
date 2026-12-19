@@ -5,7 +5,7 @@ from __future__ import annotations
 import tomllib
 from pathlib import Path
 
-from pc_radio.core.types import ChannelConfig, PPMConfig, RobotConfig, SafetyConfig
+from pc_radio.core.types import CameraConfig, ChannelConfig, PPMConfig, RobotConfig, SafetyConfig
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[3] / "configs" / "combat_bot.toml"
 
@@ -57,6 +57,7 @@ def load_robot_config(path: str | Path | None = None) -> RobotConfig:
     robot_sec = raw.get("robot", {})
     ppm_sec = raw.get("ppm", {})
     safety_sec = raw.get("safety", {})
+    camera_sec = raw.get("camera", {})
     channels_sec = raw.get("channels", {})
 
     ppm = PPMConfig(
@@ -103,11 +104,22 @@ def load_robot_config(path: str | Path | None = None) -> RobotConfig:
             slew_us_per_s=float(ch_data.get("slew_us_per_s", 0.0)),
         )
 
+    camera = CameraConfig(
+        device=str(camera_sec.get("device", "/dev/video0")),
+        width=int(camera_sec.get("width", 640)),
+        height=int(camera_sec.get("height", 480)),
+        palette=str(camera_sec.get("palette", "YUYV")),
+        skip_frames=int(camera_sec.get("skip_frames", 20)),
+        brightness=int(camera_sec.get("brightness", -15)),
+        power_line_frequency=int(camera_sec.get("power_line_frequency", 2)),
+    )
+
     cfg = RobotConfig(
         name=str(robot_sec.get("name", config_path.stem)),
         ppm=ppm,
         safety=safety,
         channels=channels,
+        camera=camera,
     )
     cfg.validate()
     return cfg
