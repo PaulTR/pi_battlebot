@@ -43,7 +43,7 @@ def _cmd_check_pi(gpio: int) -> int:
         import pigpio  # type: ignore[import-not-found]
     except ImportError:
         print("FAIL: Python `pigpio` package is not installed.")
-        print("      On Raspberry Pi Zero W run: ./scripts/setup_pi_zero_w.sh")
+        print("      On Raspberry Pi run: ./scripts/setup_pi.sh")
         return 1
 
     pi = pigpio.pi()

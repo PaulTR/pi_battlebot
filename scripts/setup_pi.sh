@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Setup script for Raspberry Pi (Zero W / 3B / 4) on Raspberry Pi OS Bookworm or Trixie.
-# Installs pigpio (via apt on Bookworm, or builds v79 from source on Debian 13 Trixie),
+# Setup script for Raspberry Pi (3B / 4 / Zero W / Zero 2 W) on Raspberry Pi OS Bookworm or Trixie.
+# Installs pigpio (via apt if a candidate exists, otherwise builds v79 from source on Debian 13 Trixie),
 # installs fswebcam for USB camera snapshots, creates .venv, and installs pc-radio.
 set -euo pipefail
 
@@ -10,11 +10,12 @@ echo "==> Updating apt and installing base packages..."
 sudo apt-get update
 sudo apt-get install -y python3-venv python3-full fswebcam
 
-if apt-cache show pigpio >/dev/null 2>&1; then
-    echo "==> Installing pigpio from apt..."
+PIGPIO_CANDIDATE="$(apt-cache policy pigpio 2>/dev/null | awk '/Candidate:/ {print $2}')"
+if [[ -n "${PIGPIO_CANDIDATE}" && "${PIGPIO_CANDIDATE}" != "(none)" ]]; then
+    echo "==> Installing pigpio (${PIGPIO_CANDIDATE}) from apt..."
     sudo apt-get install -y pigpio python3-pigpio
 else
-    echo "==> pigpio apt package not available (Debian 13 Trixie) — building pigpio v79 from source..."
+    echo "==> No apt candidate for pigpio (Debian 13 Trixie) — building pigpio v79 from source..."
     sudo apt-get install -y build-essential wget python3-setuptools
     BUILD_DIR="$(mktemp -d)"
     trap 'rm -rf "${BUILD_DIR}"' EXIT

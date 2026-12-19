@@ -50,7 +50,7 @@ class PigpioPPMBackend(RadioBackend):
             except ImportError as exc:
                 raise RuntimeError(
                     "pigpio Python module not installed. On Raspberry Pi run "
-                    "`scripts/setup_pi_zero_w.sh` or `pip install pigpio`."
+                    "`scripts/setup_pi.sh` or `pip install pigpio`."
                 ) from exc
             self._pigpio_mod = pigpio
 

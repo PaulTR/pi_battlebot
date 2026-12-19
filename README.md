@@ -131,7 +131,7 @@ SSH into the Pi and run the one-time setup script:
 ```bash
 ssh <user>@battlebot.lan
 cd ~/pc-radio
-./scripts/setup_pi_zero_w.sh
+./scripts/setup_pi.sh
 ```
 This installs `pigpio`, enables `pigpiod`, creates `.venv`, installs `pc-radio` in editable mode, and verifies `pc-radio check-pi`.
 
