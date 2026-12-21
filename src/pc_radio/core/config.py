@@ -110,7 +110,9 @@ def load_robot_config(path: str | Path | None = None) -> RobotConfig:
         height=int(camera_sec.get("height", 480)),
         palette=str(camera_sec.get("palette", "YUYV")),
         skip_frames=int(camera_sec.get("skip_frames", 20)),
-        brightness=int(camera_sec.get("brightness", 25)),
+        brightness=int(camera_sec.get("brightness", 80)),
+        gain=int(camera_sec.get("gain", 20)),
+        backlight_compensation=int(camera_sec.get("backlight_compensation", 1)),
         power_line_frequency=int(camera_sec.get("power_line_frequency", 2)),
     )
 

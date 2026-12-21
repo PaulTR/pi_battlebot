@@ -49,7 +49,9 @@ def snap_camera(
         ctrl_str = (
             f"auto_exposure=3,"
             f"power_line_frequency={cfg.power_line_frequency},"
-            f"brightness={eff_brightness}"
+            f"brightness={eff_brightness},"
+            f"gain={cfg.gain},"
+            f"backlight_compensation={cfg.backlight_compensation}"
         )
         subprocess.run(
             [v4l2_bin, "-d", cfg.device, "-c", ctrl_str],
