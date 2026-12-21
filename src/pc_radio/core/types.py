@@ -131,7 +131,7 @@ class CameraConfig:
     height: int = 480
     palette: str = "YUYV"
     skip_frames: int = 20
-    brightness: int = -15
+    brightness: int = 25
     power_line_frequency: int = 2  # 2 = 60 Hz (US), 1 = 50 Hz, 0 = disabled
 
     def validate(self) -> None:

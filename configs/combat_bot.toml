@@ -30,7 +30,7 @@ width = 640
 height = 480
 palette = "YUYV"          # Bypasses fswebcam MJPEG decoder black-frame bug
 skip_frames = 20          # Lets auto-exposure settle before capturing
-brightness = -15          # Tames overexposure on bright indoor carpet
+brightness = 25           # Verified clear lighting for downstairs arena carpet & black bot
 power_line_frequency = 2  # 2 = 60 Hz (US), 1 = 50 Hz
 
 # CH1: Steering (Left/Right) - bipolar [-1.0 .. +1.0], neutral 1500 us

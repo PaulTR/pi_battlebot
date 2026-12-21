@@ -142,7 +142,7 @@ def test_snap_camera_uses_verified_yuyv_and_v4l2_controls(
     assert res.size_bytes > 0
     assert len(calls) == 2
     assert calls[0][0].endswith("v4l2-ctl")
-    assert "brightness=-15" in calls[0][-1]
+    assert "brightness=25" in calls[0][-1]
     assert "power_line_frequency=2" in calls[0][-1]
     assert calls[1][0].endswith("fswebcam")
     assert "-p" in calls[1] and "YUYV" in calls[1]
