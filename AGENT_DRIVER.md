@@ -47,7 +47,7 @@ pc-radio track-check
 ```
 Both `ai-drive` and `live-drive` automatically run this closed-loop guardrail (`--marker-color yellow`), providing:
 * **Firm carpet torque + short-pulse caps** (`--max-throttle 0.85`, `--max-steering 0.90`, `--max-hold-s 0.28`, spot-turn cap `0.18 s`) so turns always break carpet stiction without whipping off-camera.
-* **Real-time error detection & self-correction:** `OVERSHOT_TURN` / `OVERSHOT_DISTANCE` (auto-shortens pulse duration without starving torque), `VEER_DRIFT` (learns bounded auto steering trim), `WRONG_TURN_DIRECTION`, `STALLED`, `EDGE_GUARD` (auto-reverses/turns back to center with firm torque near camera edges), `OBSTACLE_GUARD`, and `TARGET_LOST` (instant safe stop).
+* **Real-time error detection & self-correction:** `OVERSHOT_TURN` / `OVERSHOT_DISTANCE` (auto-shortens pulse duration without starving torque), `VEER_DRIFT` (learns bounded auto steering trim), `WRONG_TURN_DIRECTION`, `STALLED`, `EDGE_GUARD` (auto-reverses/turns back to center with firm torque near camera edges), `OBSTACLE_GUARD`, **`OFF_FRAME_BACKTRACK`** (automatically backtracks up to 3 attempts if the robot rolls out of view before giving up), and `TARGET_LOST` (safe stop if still missing).
 
 ---
 

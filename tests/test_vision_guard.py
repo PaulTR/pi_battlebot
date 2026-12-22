@@ -196,16 +196,39 @@ def test_overshoot_damping_veer_auto_trim_wrong_way_and_stall() -> None:
     assert "0.85" in rep4.advisory
 
 
-def test_target_lost_stops_robot_safely() -> None:
-    guard = DriveGuardrail(max_lost_frames=2)
-    guard.observe(ArenaObservation(robot_detected=True, robot_x=0.50, robot_y=0.50, heading_deg=0.0))
+def test_off_frame_backtrack_then_target_lost_stops_safely() -> None:
+    guard = DriveGuardrail(max_lost_frames=4)
+    # Robot visible at right side, drives forward (+0.85) and rolls out of frame
+    guard.observe(ArenaObservation(robot_detected=True, robot_x=0.78, robot_y=0.70, heading_deg=5.0))
+    fwd = guard.filter_command(throttle=0.85, steering=0.0, duration_s=0.25)
+    guard.record_executed(fwd)
+
+    # Lost frame #1 -> triggers OFF_FRAME_BACKTRACK with inverse (reverse) suggestion
+    rep1 = guard.observe(ArenaObservation(robot_detected=False))
+    assert "OFF_FRAME_BACKTRACK" in rep1.errors
+    assert "TARGET_LOST" not in rep1.errors
+    assert "do NOT set done=true" in guard.format_telemetry_for_prompt()
+
+    # If AI tries to keep driving forward off-frame, guardrail overrides with reverse backtrack!
+    bt_cmd = guard.filter_command(throttle=0.80, steering=0.0, duration_s=0.20)
+    assert bt_cmd.overridden is True
+    assert "OFF_FRAME_BACKTRACK" in bt_cmd.flags
+    assert bt_cmd.throttle < 0.0
+
+    # If AI itself chooses a valid reverse backtrack, guardrail allows it cleanly
+    ai_bt = guard.filter_command(throttle=-0.80, steering=0.0, duration_s=0.20)
+    assert ai_bt.overridden is False
+    assert ai_bt.throttle == pytest.approx(-0.80)
+
+    # After 3 failed backtrack frames (lost_frames == max_lost_frames == 4) -> TARGET_LOST stops safely!
     guard.observe(ArenaObservation(robot_detected=False))
-    rep = guard.observe(ArenaObservation(robot_detected=False))
-    assert "TARGET_LOST" in rep.errors
-    cmd = guard.filter_command(throttle=0.7, steering=0.2, duration_s=0.4)
-    assert cmd.overridden is True
-    assert cmd.throttle == 0.0
-    assert cmd.steering == 0.0
+    guard.observe(ArenaObservation(robot_detected=False))
+    rep4 = guard.observe(ArenaObservation(robot_detected=False))
+    assert "TARGET_LOST" in rep4.errors
+    stop_cmd = guard.filter_command(throttle=-0.80, steering=0.0, duration_s=0.20)
+    assert stop_cmd.overridden is True
+    assert stop_cmd.throttle == 0.0
+    assert stop_cmd.steering == 0.0
 
 
 def test_ai_driver_end_to_end_guardrail_overrides_runaway_edge_command(

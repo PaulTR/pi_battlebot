@@ -115,9 +115,13 @@ def build_live_system_instruction(goal: str) -> str:
         "DRIVING RULES:\n"
         "1. Immediately start steering by calling `set_drive(throttle, steering, hold_seconds)`.\n"
         "2. Watch the live video stream continuously and refresh `set_drive` every ~0.4-0.7 seconds.\n"
-        "3. Keep clear of furniture, walls, obstacles, and camera frame edges. Call `stop_robot` if unsure.\n"
-        "4. Keep spoken commentary ultra-brief (2-5 words) so tool calls stay snappy.\n"
-        "5. Call `task_complete` as soon as the mission goal is finished."
+        "3. Keep clear of furniture, walls, obstacles, and camera frame edges.\n"
+        "4. IF THE ROBOT LEAVES THE FRAME: Do NOT give up or call `task_complete`! Backtrack right away "
+        "by reversing/inverting your last move (e.g. negative throttle if you drove forward out of view, "
+        "or follow any [TELEMETRY ALERT] backtrack suggestion) until the robot is back in frame, then "
+        "resume the mission.\n"
+        "5. Keep spoken commentary ultra-brief (2-5 words) so tool calls stay snappy.\n"
+        "6. Call `task_complete` ONLY when the mission goal is finished (or after repeated backtracks fail)."
     )
 
 

@@ -444,7 +444,7 @@ class DriveGuardrail:
     edge_margin: float = 0.14
     hard_edge_margin: float = 0.08
     obstacle_clearance: float = 0.07
-    max_lost_frames: int = 2
+    max_lost_frames: int = 4  # Allow up to 3 backtrack attempts before aborting as TARGET_LOST
 
     # Adaptive runtime state (scales pulse DURATION on overshoot instead of starving carpet torque!)
     duration_scale: float = 1.0
@@ -455,7 +455,9 @@ class DriveGuardrail:
     ever_locked: bool = False
     prev_obs: ArenaObservation | None = None
     last_obs: ArenaObservation | None = None
+    last_visible_obs: ArenaObservation | None = None
     last_cmd: ExecutedMove | None = None
+    visible_move_history: list[ExecutedMove] = field(default_factory=list)
     last_report: ErrorReport = field(default_factory=ErrorReport)
     inferred_heading_deg: float | None = None
     overshoot_count: int = 0
@@ -477,6 +479,7 @@ class DriveGuardrail:
         if obs.robot_detected:
             self.ever_locked = True
             self.lost_frames = 0
+            self.last_visible_obs = obs
             if obs.heading_deg is not None:
                 self.inferred_heading_deg = obs.heading_deg
         elif self.ever_locked:
@@ -584,7 +587,16 @@ class DriveGuardrail:
         if self.ever_locked and self.lost_frames >= self.max_lost_frames:
             errors.append("TARGET_LOST")
             advisories.append(
-                f"Robot missing from camera for {self.lost_frames} frames — stopping safely."
+                f"Robot still missing after {self.lost_frames - 1} backtrack attempts — stopping safely."
+            )
+        elif self.ever_locked and self.lost_frames >= 1:
+            errors.append("OFF_FRAME_BACKTRACK")
+            bt = self.suggest_backtrack_move()
+            max_tries = max(1, self.max_lost_frames - 1)
+            advisories.append(
+                f"Robot left camera view (backtrack attempt {self.lost_frames}/{max_tries})! "
+                f"Do NOT set done=true yet — backtrack into frame with approx "
+                f"thr={bt.throttle:+.2f}, str={bt.steering:+.2f}, dur={bt.duration_s:.2f}s."
             )
 
         self.prev_obs = self.last_obs
@@ -599,6 +611,50 @@ class DriveGuardrail:
         )
         return self.last_report
 
+    def suggest_backtrack_move(self) -> GuardedCommand:
+        """Compute an inverse move from recent visible history to return an off-frame robot to view."""
+        # Prefer inverting the most recent translational move if the latest move was a tiny spot-turn
+        # right before leaving frame, otherwise invert the last visible move directly.
+        src: ExecutedMove | None = None
+        if self.visible_move_history:
+            idx = max(0, len(self.visible_move_history) - self.lost_frames)
+            src = self.visible_move_history[idx]
+            if abs(src.throttle) < 0.2:
+                # Look back for a recent forward/reverse move to undo if robot slid past edge
+                for prev_m in reversed(self.visible_move_history):
+                    if abs(prev_m.throttle) >= 0.35:
+                        src = prev_m
+                        break
+
+        if src is not None:
+            inv_thr = round(max(-self.max_throttle, min(self.max_throttle, -src.throttle)), 3)
+            inv_ste = round(max(-self.max_steering, min(self.max_steering, -src.steering)), 3)
+            dur = round(max(0.14, min(self.max_hold_s, src.duration_s)), 3)
+            # If last move had almost zero throttle, bias a gentle reverse to pull back into view
+            if abs(inv_thr) < 0.1 and abs(inv_ste) < 0.1:
+                inv_thr = round(-min(0.80, self.max_throttle), 3)
+                dur = min(0.20, self.max_hold_s)
+            return GuardedCommand(
+                throttle=inv_thr,
+                steering=inv_ste,
+                duration_s=dur,
+                overridden=True,
+                reason=(
+                    f"OFF_FRAME_BACKTRACK: inverting prior move "
+                    f"(thr={src.throttle:+.2f}, str={src.steering:+.2f}) to return into frame"
+                ),
+                flags=("OFF_FRAME_BACKTRACK",),
+            )
+
+        return GuardedCommand(
+            throttle=round(-min(0.80, self.max_throttle), 3),
+            steering=0.0,
+            duration_s=min(0.20, self.max_hold_s),
+            overridden=True,
+            reason="OFF_FRAME_BACKTRACK: reversing briefly to return into camera frame",
+            flags=("OFF_FRAME_BACKTRACK",),
+        )
+
     def filter_command(
         self,
         throttle: float,
@@ -606,20 +662,33 @@ class DriveGuardrail:
         duration_s: float,
         obs: ArenaObservation | None = None,
     ) -> GuardedCommand:
-        """Apply hard safety clamps, adaptive damping/trim, geofence & obstacle recovery."""
+        """Apply hard safety clamps, backtrack recovery, geofence & obstacle safety."""
         cur = obs if obs is not None else self.last_obs
         flags: list[str] = []
 
-        # 0) Lost target fail-safe: NEVER drive blind off-camera
+        # 0) Lost target fail-safe vs controlled backtrack window
         if self.ever_locked and self.lost_frames >= self.max_lost_frames:
             return GuardedCommand(
                 throttle=0.0,
                 steering=0.0,
                 duration_s=0.10,
                 overridden=True,
-                reason="TARGET_LOST: stopping safely because robot left camera view",
+                reason="TARGET_LOST: stopping safely after backtrack attempts failed",
                 flags=("TARGET_LOST",),
             )
+        if self.ever_locked and self.lost_frames >= 1:
+            # While off-frame, allow Gemini's backtrack if it reverses/undoes motion,
+            # but intercept zero-motion or continuing forward in the same off-frame direction!
+            bt = self.suggest_backtrack_move()
+            last_vis_move = self.visible_move_history[-1] if self.visible_move_history else None
+            same_forward_dir = (
+                last_vis_move is not None
+                and abs(last_vis_move.throttle) >= 0.35
+                and (throttle * last_vis_move.throttle) > 0
+            )
+            no_motion = abs(throttle) < 0.25 and abs(steering) < 0.25
+            if same_forward_dir or no_motion:
+                return bt
 
         # 1) Hard AI torque clamps + pulse-width duration scaling (keeps carpet breakaway torque!)
         thr = max(-self.max_throttle, min(self.max_throttle, float(throttle) * self.throttle_scale))
@@ -744,12 +813,18 @@ class DriveGuardrail:
         )
 
     def record_executed(self, cmd: GuardedCommand) -> None:
-        self.last_cmd = ExecutedMove(
+        executed = ExecutedMove(
             throttle=cmd.throttle,
             steering=cmd.steering,
             duration_s=cmd.duration_s,
             overridden=cmd.overridden,
         )
+        self.last_cmd = executed
+        # Only push moves started while the robot was visible so backtrack unwinds the actual path out
+        if self.lost_frames == 0 and (abs(cmd.throttle) >= 0.15 or abs(cmd.steering) >= 0.15):
+            self.visible_move_history.append(executed)
+            if len(self.visible_move_history) > 6:
+                del self.visible_move_history[:-6]
 
     def format_telemetry_for_prompt(self) -> str:
         """Render concise, high-signal measured telemetry + error alerts for Gemini."""
@@ -780,7 +855,17 @@ class DriveGuardrail:
                     f"  - Near frame edge: turn {turn_word} by ~{abs(delta_c):.0f}° to point back toward center (0.50, 0.50)."
                 )
         else:
-            lines.append(f"  - Robot NOT detected (lost_frames={self.lost_frames}).")
+            last_v = self.last_visible_obs
+            if last_v is not None and last_v.robot_x is not None and last_v.robot_y is not None:
+                bt = self.suggest_backtrack_move()
+                lines.append(
+                    f"  - Robot NOT detected (lost_frames={self.lost_frames}/{self.max_lost_frames - 1}); "
+                    f"last seen at ({last_v.robot_x:.2f}, {last_v.robot_y:.2f}). "
+                    f"Suggested backtrack to return into frame: thr={bt.throttle:+.2f}, "
+                    f"str={bt.steering:+.2f}, dur={bt.duration_s:.2f}s (do NOT set done=true while backtracking)."
+                )
+            else:
+                lines.append(f"  - Robot NOT detected (lost_frames={self.lost_frames}).")
 
         if obs.obstacle_detected and obs.obstacle_x is not None and obs.obstacle_y is not None:
             dist_s = f"{obs.obstacle_distance:.2f}" if obs.obstacle_distance is not None else "?"

@@ -72,7 +72,11 @@ DRIVE_DECISION_SCHEMA: dict[str, Any] = {
         },
         "done": {
             "type": "boolean",
-            "description": "True ONLY when the mission goal is fully complete or an unsafe boundary requires stopping.",
+            "description": (
+                "True ONLY when the mission goal is fully complete OR after multiple backtrack "
+                "attempts still fail to bring the robot back into frame. Do NOT set True on the "
+                "first frame the robot leaves view — backtrack first!"
+            ),
         },
     },
     "required": ["throttle", "steering", "duration_s", "phase", "note", "done"],
@@ -147,7 +151,12 @@ def build_driver_prompt(
         "RULES:\n"
         "- Output strict JSON only.\n"
         "- Keep clear of furniture legs, walls, obstacles, and the edges of the camera frame.\n"
-        "- Never stop early unless the goal is achieved (`done=true`) or the robot is about to leave frame.\n"
+        "- IF THE ROBOT LEAVES THE FRAME (or is not visible): DO NOT give up or set `done=true`! "
+        "Instead, BACKTRACK immediately to return into the camera frame by reversing/inverting your "
+        "recent move(s) (follow the suggested backtrack command in MEASURED TELEMETRY—e.g. negative "
+        "throttle to back up if you drove forward off the edge, or undo the last turn), then resume "
+        "the mission once visible again. Only set `done=true` if the mission goal is complete or "
+        "3 backtrack attempts fail to bring the robot back into view.\n"
         f"RECENT ACTIONS:\n{hist_block}\n"
         "Inspect the attached live frame and measured telemetry, then choose the next controlled drive command."
     )
@@ -307,9 +316,16 @@ def run_fast_ai_driver(
             )
 
             if decision.done:
-                send_cmd({"cmd": "set_drive", "throttle": 0.0, "steering": 0.0, "hold_s": 0.1})
-                print("\nMission marked DONE by AI — drive zeroed safely.")
-                break
+                if enable_guard and 1 <= active_guard.lost_frames < active_guard.max_lost_frames:
+                    print(
+                        "  [GUARDRAIL BACKTRACK] Ignoring premature done=True while off-frame; "
+                        "backtracking to return into view.",
+                        flush=True,
+                    )
+                else:
+                    send_cmd({"cmd": "set_drive", "throttle": 0.0, "steering": 0.0, "hold_s": 0.1})
+                    print("\nMission marked DONE by AI — drive zeroed safely.")
+                    break
 
             if enable_guard:
                 guarded = active_guard.filter_command(
