@@ -15,7 +15,11 @@ import pytest
 from pc_radio.backends.mock import MockBackend
 from pc_radio.core.config import default_malenki_hv_config
 from pc_radio.core.env import load_dotenv
-from pc_radio.frontends.ai_driver import DriveDecision, run_fast_ai_driver
+from pc_radio.frontends.ai_driver import (
+    DriveDecision,
+    resolve_ai_thinking_level,
+    run_fast_ai_driver,
+)
 from pc_radio.frontends.api import CombatRobotController
 from pc_radio.frontends.camera import SnapResult, extract_jpegs_from_buffer
 from pc_radio.frontends.daemon import RadioDaemonServer, send_daemon_command
@@ -184,7 +188,7 @@ def test_fast_ai_driver_pipelined_loop_and_clean_stop(monkeypatch: pytest.Monkey
     decisions = run_fast_ai_driver(
         goal="Orbit blue hexapod",
         config=cfg,
-        model="gemini-4-hydrogen",
+        model="gemini-helium",
         max_steps=5,
         continuous=True,
         client_factory=lambda _k: _FakeClient(),
@@ -196,9 +200,14 @@ def test_fast_ai_driver_pipelined_loop_and_clean_stop(monkeypatch: pytest.Monkey
     assert decisions[0] == DriveDecision(0.85, 0.45, 0.7, "orbiting", "curving right around hexapod", False)
     assert decisions[1].done is True
     assert api_calls[0]["store"] is False
-    assert api_calls[0]["model"] == "gemini-4-hydrogen"
+    assert api_calls[0]["model"] == "gemini-helium"
+    assert api_calls[0]["generation_config"] == {"thinking_level": "minimal"}
     assert api_calls[0]["input"][1]["type"] == "image"
     assert api_calls[0]["response_format"]["mime_type"] == "application/json"
+
+    assert resolve_ai_thinking_level("gemini-helium", "minimal") == "minimal"
+    assert resolve_ai_thinking_level("gemini-4-neon", "minimal") == "low"
+    assert resolve_ai_thinking_level("gemini-4-carbon", "minimal") == "low"
 
     # Sent continuous set_drive on step 1 and zeroed drive cleanly on completion/finally
     set_drives = [c for c in sent_commands if c["cmd"] == "set_drive"]
@@ -284,7 +293,7 @@ def test_live_driver_tool_declarations_and_mock_session(monkeypatch: pytest.Monk
 
     class _FakeLive:
         def connect(self, *, model: str, config: Any) -> _FakeSession:
-            assert model == "gemini-4-live"
+            assert model == "gemini-live-1"
             assert config.response_modalities == ["AUDIO"]
             return _FakeSession()
 

@@ -10,7 +10,11 @@ from pathlib import Path
 from typing import Any
 
 from pc_radio.core.config import load_robot_config
-from pc_radio.frontends.ai_driver import DEFAULT_AI_MODEL, run_fast_ai_driver
+from pc_radio.frontends.ai_driver import (
+    DEFAULT_AI_MODEL,
+    DEFAULT_AI_THINKING_LEVEL,
+    run_fast_ai_driver,
+)
 from pc_radio.frontends.api import BackendName, CombatRobotController
 from pc_radio.frontends.camera import DEFAULT_SNAP_PATH, snap_camera
 from pc_radio.frontends.daemon import (
@@ -328,7 +332,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ai.add_argument(
         "--model",
         default=DEFAULT_AI_MODEL,
-        help=f"Gemini model ID (default: {DEFAULT_AI_MODEL}; also try gemini-3.5-flash-lite)",
+        help=f"Gemini model ID (default: {DEFAULT_AI_MODEL})",
+    )
+    p_ai.add_argument(
+        "--thinking",
+        choices=("minimal", "low", "medium", "high", "xhigh"),
+        default=DEFAULT_AI_THINKING_LEVEL,
+        help=f"Gemini thinking level (default: {DEFAULT_AI_THINKING_LEVEL} for fastest real-time driving)",
     )
     p_ai.add_argument("--max-steps", type=int, default=40)
     p_ai.add_argument("--max-hold-s", type=float, default=1.2)
@@ -340,7 +350,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_live = sub.add_parser(
         "live-drive",
-        help="Tier 3: Real-time streaming Gemini 4 Live (`gemini-4-live`) WebSocket video pilot",
+        help="Tier 3: Real-time streaming Gemini Live 1 (`gemini-live-1`) WebSocket video pilot",
     )
     p_live.add_argument(
         "--goal",
@@ -353,9 +363,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_live.add_argument("--max-hold-s", type=float, default=1.2, help="Per-command watchdog hold cap (default: 1.2s)")
     p_live.add_argument(
         "--thinking",
-        choices=("minimal", "low"),
+        choices=("minimal", "low", "medium", "high"),
         default="minimal",
-        help="Gemini 4 Live thinking level (minimal = lowest latency)",
+        help="Gemini Live thinking level (minimal = lowest latency)",
     )
 
     p_weapon = sub.add_parser(
@@ -447,6 +457,7 @@ def main(argv: list[str] | None = None) -> int:
             goal=args.goal,
             config=cfg,
             model=args.model,
+            thinking_level=args.thinking,
             socket_path=args.socket,
             max_steps=args.max_steps,
             continuous=not args.step_mode,

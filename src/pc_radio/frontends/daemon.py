@@ -24,7 +24,7 @@ class RadioDaemonServer:
 
     Safety guarantees enforced inside the daemon:
       1. Bounded `move` / `sequence` bursts always auto-return drive to (0.0, 0.0).
-      2. Continuous `set_drive` (used by direct Gemini API / Gemini 4 Live loops) enforces a
+      2. Continuous `set_drive` (used by direct Gemini API / Gemini Live 1 loops) enforces a
          background `hold_s` watchdog (clamped to `max_move_s`) that automatically zeroes drive
          if the AI loop pauses or disconnects.
       3. Weapon output is HARD-DISABLED unless `allow_weapon=True` is explicitly passed at startup.

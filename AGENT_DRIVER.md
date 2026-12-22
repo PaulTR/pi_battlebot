@@ -1,4 +1,4 @@
-# AI Battlebot Driver Guide (`agy`, Fast Gemini API & Gemini 4 Live)
+# AI Battlebot Driver Guide (`agy`, Fast Gemini API & Gemini Live 1)
 
 `pc-radio` supports **three AI driving modes**, all sharing the same rock-solid safety daemon (`pc-radio daemon`), warm ~50 ms USB camera stream, hard weapon lock (`CH3 = 1000 µs` OFF), and physical FS-i6 **`SwD` UP** instant override.
 
@@ -38,28 +38,30 @@ pc-radio daemon --arm-drive --max-move-s 1.5
 
 ---
 
-## 2. Mode C (Fastest & Continuous!): Gemini 4 Live (`pc-radio live-drive`)
+## 2. Mode C (Fastest & Continuous!): Gemini Live 1 (`pc-radio live-drive`)
 
-Streams continuous live video (`1.5 fps`) over a persistent WebSocket to **`gemini-4-live`** (`v1beta`, `thinking_level="minimal"`) with `NON_BLOCKING` `set_drive` tool calls—so the robot **drives smoothly without stopping to think**, and you can even type live steering tweaks (`tighter circle!`, `reverse!`, `stop`) right in SSH while it drives:
+Streams continuous live video (`1.5 fps`) over a persistent WebSocket to **`gemini-live-1`** (`v1beta`, `thinking_level="minimal"`) with `NON_BLOCKING` `set_drive` tool calls—so the robot **drives smoothly without stopping to think**, and you can even type live steering tweaks (`tighter circle!`, `reverse!`, `stop`) right in SSH while it drives:
 
 ```bash
 source ~/pc-radio/.venv/bin/activate
 pc-radio live-drive --goal "Drive the robot in a smooth continuous 360-degree circle around the blue hexapod without colliding or leaving the frame."
 ```
+*(Uses `gemini-live-1` by default; pass `--model gemini-4-live` if you ever want the previous-generation Live model, or `--thinking low` for background reasoning.)*
 
 ---
 
 ## 3. Mode B (Fast Direct API Loop): `pc-radio ai-drive`
 
-Bypasses coding-agent overhead and runs a stateless structured-JSON vision loop via **`gemini-4-hydrogen`** (or `--model gemini-3.5-flash-lite`) with **pipelined continuous driving** (keeps moving on the current curved arc while the next ~0.7 s API call is in flight, protected by a fail-closed hold watchdog):
+Bypasses coding-agent overhead and runs a stateless structured-JSON vision loop via **`gemini-helium`** (`thinking_level="minimal"` to override Helium's `high` default for low-latency steering) with **pipelined continuous driving** (keeps moving on the current curved arc while the next API call is in flight, protected by a fail-closed hold watchdog):
 
 ```bash
 source ~/pc-radio/.venv/bin/activate
 pc-radio ai-drive \
-  --model gemini-4-hydrogen \
+  --model gemini-helium \
+  --thinking minimal \
   --goal "Drive the robot in a smooth 360-degree circle around the blue hexapod without hitting it or leaving the camera frame."
 ```
-*(Add `--step-mode` if you want cautious stop-and-check bursts instead of continuous pipelining.)*
+*(Add `--step-mode` if you want cautious stop-and-check bursts instead of continuous pipelining, or `--thinking low` / `--model gemini-4-neon` if you want deeper visual reasoning.)*
 
 ---
 

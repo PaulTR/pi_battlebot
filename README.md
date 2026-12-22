@@ -187,16 +187,87 @@ You can tune pulse durations, endpoints, direction inversion, and slew rates in 
 
 ---
 
-## 7. Ready for Camera + AI Autonomous Control
+## 7. Autonomous AI Driving (USB Camera + Gemini)
 
-When driving programmatically from a vision/AI loop (no SSH keyboard repeat delay!), import `CombatRobotController` directly for smooth, jitter-free 50 Hz control:
+`pc-radio` includes a warm camera stream (`~50 ms` per `320×240` JPEG via `ffmpeg`) and a local safety daemon (`pc-radio daemon`) that supports **three AI driving modes**. For AI + webcam workloads, use a **Raspberry Pi 3B (or 4)** running **64-bit Raspberry Pi OS Lite** with a solid **5.1 V / 2.5 A–3.5 A** power supply (to avoid USB-camera brownouts).
+
+### Comparing the 3 AI Driving Modes
+
+| Mode | Command | How It Works | Best For |
+| :--- | :--- | :--- | :--- |
+| **Tier 1 (`agy` CLI)** | `agy` + `pc-radio move`/`sequence` | Agent runs CLI commands turn-by-turn and inspects `/tmp/battlebot_view.jpg` | Interactive experimentation & multi-step reasoning (`~3–8 s/step`) |
+| **Tier 2 (`ai-drive`)** | `pc-radio ai-drive` | Direct stateless Python loop using the **Gemini Interactions API** (`gemini-helium`, `thinking_level="minimal"`) with strict JSON output (`throttle`, `steering`, `duration_s`) and pipelined continuous driving | **Most predictable & debuggable fast driving** (`~0.6–1.2 s/step`, no conversation drift, easy `--step-mode`) |
+| **Tier 3 (`live-drive`)** | `pc-radio live-drive` | Persistent WebSocket to **Gemini Live 1** (`gemini-live-1`, `v1beta`) streaming continuous `1.5 fps` video with `NON_BLOCKING` `set_drive` tool calls | **Smoothest real-time continuous motion & live mid-run steering** (sees motion continuously across frames; type nudges like `tighter` or `stop` in SSH while it drives) |
+
+### A. One-Time Setup on the Pi (Camera + Gemini SDK + API Key)
+
+1. Install system video tools and the `google-genai` SDK:
+   ```bash
+   cd ~/pc-radio && git pull
+   sudo apt-get install -y ffmpeg v4l-utils fswebcam
+   source .venv/bin/activate
+   pip install -e ".[pi,ai]"
+   ```
+2. Save your Gemini API key in a **local gitignored `.env` file** on the Pi *(never commit `.env`!)*:
+   ```bash
+   echo 'GEMINI_API_KEY=your_api_key_here' > ~/pc-radio/.env
+   chmod 600 ~/pc-radio/.env
+   ```
+3. *(Optional)* Verify camera framing & exposure (`brightness = 80`, `gain = 20`, `YUYV` are pre-configured in [configs/combat_bot.toml](configs/combat_bot.toml)):
+   ```bash
+   pc-radio snap /tmp/battlebot_view.jpg
+   # On your Mac:
+   scp <user>@battlebot.lan:/tmp/battlebot_view.jpg /tmp/battlebot_view.jpg && open /tmp/battlebot_view.jpg
+   ```
+
+### B. Start the Safety Daemon (Terminal 1 — Always Required for AI Modes)
+
+Keep **`SwD` UP** on your FS-i6 while powering on the robot, start the daemon, then flip **`SwD` DOWN** when ready for AI control:
+```bash
+source ~/pc-radio/.venv/bin/activate
+pc-radio daemon --arm-drive --max-move-s 1.5
+```
+* Confirm it prints **`Camera: WARM (320x240@15fps)`**.
+* **Weapon safety:** CH3 weapon stays **hard-locked OFF (`1000 µs`)** unless you explicitly pass `--allow-weapon`.
+* **Instant override:** Flip **`SwD` UP** on your FS-i6 (or press **`Ctrl-C`** in Terminal 1) at any moment.
+
+### C. Launch an AI Pilot (Terminal 2)
+
+Activate `.venv` in a second SSH terminal (`source ~/pc-radio/.venv/bin/activate`), then run **any** of the modes below:
+
+#### Tier 3 — Real-Time Streaming Video (`gemini-live-1`)
+Streams live `1.5 fps` video over WebSocket to **Gemini Live 1** (`gemini-live-1`, Google's GA Live API model) and updates steering continuously with zero stop-and-go pauses. While running, you can type live text instructions + `Enter` right in SSH (e.g. `tighter circle`, `reverse`, or `stop`):
+```bash
+pc-radio live-drive \
+  --goal "Drive the black robot car in a smooth continuous 360-degree circle around the blue hexapod without colliding or leaving the frame."
+```
+*(Useful flags: `--model gemini-live-1`, `--fps 1.5`, `--max-seconds 90`, `--max-hold-s 1.2`, `--thinking minimal|low|medium|high`.)*
+
+#### Tier 2 — Fast Direct Gemini Interactions API (`ai-drive`)
+Sends one fresh `320×240` frame per tick to **`gemini-helium`** (`thinking_level="minimal"` by default for low latency, overriding Helium's `high` default) with strict JSON schema output. By default it pipelines commands so the robot keeps moving smoothly while the next API call is in flight:
+```bash
+pc-radio ai-drive \
+  --model gemini-helium \
+  --thinking minimal \
+  --goal "Drive the black robot car in a smooth 360-degree circle around the blue hexapod without hitting it or leaving the frame."
+```
+*(For cautious step-and-stop testing, add `--step-mode`; for deeper visual reasoning, try `--thinking low` or `--model gemini-4-neon`.)*
+
+#### Tier 1 — Interactive Agentic CLI (`agy`)
+Launch `agy` in `~/pc-radio` and point it at [AGENT_DRIVER.md](AGENT_DRIVER.md). It can call `pc-radio snap`, `pc-radio move --throttle ... --steering ... --seconds ... --snap`, and `pc-radio sequence --moves '[...]' --snap` using the daemon's ~50 ms warm camera.
+
+---
+
+## 8. Python API (Custom Autonomy Scripts)
+
+When writing your own vision/control loop in Python, import `CombatRobotController` directly for jitter-free 50 Hz control:
 
 ```python
 import time
 from pc_radio import CombatRobotController
 
 with CombatRobotController(backend="pigpio") as bot:
-    bot.enable_drive_deadman(True)   # auto-zeros drive if AI inference stalls
+    bot.enable_drive_deadman(True)   # auto-zeros drive if your loop stalls
     bot.arm_drive()
 
     # Example vision/AI control loop

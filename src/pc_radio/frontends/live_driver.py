@@ -1,4 +1,4 @@
-"""Real-time Gemini 4 Live (`gemini-4-live`) WebSocket video streaming battlebot pilot (Tier 3)."""
+"""Real-time Gemini Live 1 (`gemini-live-1`) WebSocket video streaming battlebot pilot (Tier 3)."""
 
 from __future__ import annotations
 
@@ -15,7 +15,10 @@ from pc_radio.core.types import RobotConfig
 from pc_radio.frontends.camera import PersistentCamera
 from pc_radio.frontends.daemon import DEFAULT_SOCKET_PATH, send_daemon_command
 
-LIVE_MODEL = "gemini-4-live"
+# Gemini Live 1 (GA Dec 2026): recommended production Live API model on v1beta
+# BidiGenerateContent WebSockets (drop-in upgrade over `gemini-4-live`, supporting
+# `thinking_level="minimal"`, proactive video, and NON_BLOCKING tool calls).
+LIVE_MODEL = "gemini-live-1"
 
 
 def build_live_tool_declarations(types_mod: Any) -> list[Any]:
@@ -130,7 +133,7 @@ async def _run_live_session_async(
         from google.genai import types
     except ImportError as exc:
         raise RuntimeError(
-            "google-genai >= 3.2.0 is required for Gemini 4 Live. "
+            "google-genai >= 3.8.0 is required for Gemini Live 1. "
             "Install with: `pip install -e '.[ai]'`"
         ) from exc
 
@@ -182,7 +185,7 @@ async def _run_live_session_async(
     last_tool_time = [time.monotonic()]
     frame_interval = 1.0 / max(0.5, min(5.0, video_fps))
 
-    print(f"=== pc-radio Gemini 4 Live Pilot ({model} @ {video_fps:.1f} fps, thinking={thinking_level}) ===")
+    print(f"=== pc-radio Gemini Live Pilot ({model} @ {video_fps:.1f} fps, thinking={thinking_level}) ===")
     print(f"Goal: {goal}")
     print("Type live instructions + Enter anytime (e.g. 'tighter circle', 'stop'), or Ctrl-C to abort.\n")
 

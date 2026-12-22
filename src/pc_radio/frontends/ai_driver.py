@@ -15,7 +15,23 @@ from pc_radio.core.types import RobotConfig
 from pc_radio.frontends.camera import PersistentCamera
 from pc_radio.frontends.daemon import DEFAULT_SOCKET_PATH, send_daemon_command
 
-DEFAULT_AI_MODEL = "gemini-4-hydrogen"
+DEFAULT_AI_MODEL = "gemini-helium"
+DEFAULT_AI_THINKING_LEVEL = "minimal"
+
+
+def resolve_ai_thinking_level(model: str, thinking_level: str) -> str:
+    """Ensure thinking_level is valid for the selected Gemini 4 / Helium model.
+
+    `gemini-helium` defaults to `high` reasoning if omitted, so we explicitly pass
+    `minimal` for low-latency real-time driving. `gemini-4-neon` and `gemini-4-carbon`
+    do not support `minimal`, so fall back cleanly to `low` if selected.
+    """
+    level = thinking_level.strip().lower()
+    if level == "minimal" and (
+        model.startswith("gemini-4-neon") or model.startswith("gemini-4-carbon")
+    ):
+        return "low"
+    return level
 
 DRIVE_DECISION_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -114,6 +130,7 @@ def run_fast_ai_driver(
     config: RobotConfig,
     *,
     model: str = DEFAULT_AI_MODEL,
+    thinking_level: str = DEFAULT_AI_THINKING_LEVEL,
     socket_path: Path = DEFAULT_SOCKET_PATH,
     max_steps: int = 40,
     continuous: bool = True,
@@ -156,9 +173,13 @@ def run_fast_ai_driver(
             local_cam.start()
             frame_provider = lambda: local_cam.get_latest_jpeg(wait_fresh=True)
 
+    effective_thinking = resolve_ai_thinking_level(model, thinking_level)
     decisions: list[DriveDecision] = []
     history: deque[str] = deque(maxlen=6)
-    print(f"=== pc-radio Fast AI Driver ({model}, continuous={continuous}) ===")
+    print(
+        f"=== pc-radio Fast AI Driver ({model}, thinking={effective_thinking}, "
+        f"continuous={continuous}) ==="
+    )
     print(f"Goal: {goal}")
     print("Press Ctrl-C (or flip FS-i6 SwD UP) anytime to stop immediately.\n")
 
@@ -179,6 +200,7 @@ def run_fast_ai_driver(
                         "mime_type": "image/jpeg",
                     },
                 ],
+                generation_config={"thinking_level": effective_thinking},
                 response_format={
                     "type": "text",
                     "mime_type": "application/json",
