@@ -129,6 +129,10 @@ class CameraConfig:
     device: str = "/dev/video0"
     width: int = 640
     height: int = 480
+    stream_width: int = 320
+    stream_height: int = 240
+    stream_fps: int = 15
+    jpeg_quality: int = 7  # ffmpeg mjpeg qscale (2=best/large, 7=crisp ~20KB, 12=small)
     palette: str = "YUYV"
     skip_frames: int = 20
     brightness: int = 80
@@ -139,6 +143,12 @@ class CameraConfig:
     def validate(self) -> None:
         if self.width <= 0 or self.height <= 0:
             raise ValueError(f"Invalid camera resolution {self.width}x{self.height}")
+        if self.stream_width <= 0 or self.stream_height <= 0:
+            raise ValueError(
+                f"Invalid stream resolution {self.stream_width}x{self.stream_height}"
+            )
+        if not (1 <= self.stream_fps <= 30):
+            raise ValueError(f"stream_fps must be 1..30, got {self.stream_fps}")
         if self.skip_frames < 0:
             raise ValueError("skip_frames must be >= 0")
 

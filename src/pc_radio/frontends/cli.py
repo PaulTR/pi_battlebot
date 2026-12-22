@@ -1,4 +1,4 @@
-"""Command-line interface for pc-radio (teleop, bench-test, AI daemon, camera snap, bounded moves)."""
+"""Command-line interface for pc-radio (teleop, bench-test, AI daemon, Gemini API & Live drivers)."""
 
 from __future__ import annotations
 
@@ -7,8 +7,10 @@ import json
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 from pc_radio.core.config import load_robot_config
+from pc_radio.frontends.ai_driver import DEFAULT_AI_MODEL, run_fast_ai_driver
 from pc_radio.frontends.api import BackendName, CombatRobotController
 from pc_radio.frontends.camera import DEFAULT_SNAP_PATH, snap_camera
 from pc_radio.frontends.daemon import (
@@ -16,6 +18,7 @@ from pc_radio.frontends.daemon import (
     RadioDaemonServer,
     send_daemon_command,
 )
+from pc_radio.frontends.live_driver import LIVE_MODEL, run_live_ai_driver
 from pc_radio.frontends.teleop import run_ssh_teleop
 
 
@@ -36,9 +39,11 @@ def _cmd_show_config(config_path: Path | None) -> int:
         f"max_weapon_scale={cfg.safety.max_weapon_scale}"
     )
     print(
-        f"Camera: device={cfg.camera.device}, {cfg.camera.width}x{cfg.camera.height} "
-        f"{cfg.camera.palette}, skip={cfg.camera.skip_frames}, "
-        f"brightness={cfg.camera.brightness}, power_line_freq={cfg.camera.power_line_frequency}"
+        f"Camera: device={cfg.camera.device}, capture={cfg.camera.width}x{cfg.camera.height} "
+        f"{cfg.camera.palette}, stream={cfg.camera.stream_width}x{cfg.camera.stream_height} "
+        f"@{cfg.camera.stream_fps}fps (q={cfg.camera.jpeg_quality}), "
+        f"brightness={cfg.camera.brightness}, gain={cfg.camera.gain}, "
+        f"backlight={cfg.camera.backlight_compensation}"
     )
     print("Channels:")
     for ch in sorted(cfg.channels.values(), key=lambda c: c.index):
@@ -110,12 +115,27 @@ def _cmd_bench_test(
     return 0
 
 
-def _cmd_snap(
+def _snap_prefer_warm_daemon(
     config_path: Path | None,
     out_path: Path,
-    brightness: int | None,
-    skip_frames: int | None,
-) -> int:
+    socket_path: Path,
+    *,
+    brightness: int | None = None,
+    skip_frames: int | None = None,
+) -> dict[str, Any]:
+    """Use the running daemon's ~50 ms warm camera when available; fall back to fswebcam."""
+    if brightness is None and skip_frames is None and socket_path.exists():
+        try:
+            resp = send_daemon_command(
+                {"cmd": "snap", "path": str(out_path), "wait_fresh": True},
+                socket_path=socket_path,
+                timeout_s=4.0,
+            )
+            if resp.get("ok"):
+                return resp
+        except Exception:
+            pass
+
     cfg = load_robot_config(config_path)
     result = snap_camera(
         out_path=out_path,
@@ -123,17 +143,13 @@ def _cmd_snap(
         brightness=brightness,
         skip_frames=skip_frames,
     )
-    print(
-        json.dumps(
-            {
-                "ok": True,
-                "path": str(result.path),
-                "size_bytes": result.size_bytes,
-                "elapsed_ms": result.elapsed_ms,
-            }
-        )
-    )
-    return 0
+    return {
+        "ok": True,
+        "path": str(result.path),
+        "size_bytes": result.size_bytes,
+        "elapsed_ms": result.elapsed_ms,
+        "source": result.source,
+    }
 
 
 def _cmd_daemon(
@@ -145,6 +161,7 @@ def _cmd_daemon(
     max_move_s: float,
     max_weapon_s: float,
     settle_s: float,
+    enable_camera: bool,
 ) -> int:
     cfg = load_robot_config(config_path)
     controller = CombatRobotController(
@@ -158,14 +175,27 @@ def _cmd_daemon(
         max_move_s=max_move_s,
         max_weapon_s=max_weapon_s,
         settle_s=settle_s,
+        enable_camera=enable_camera,
     )
+    daemon.start()
     weapon_note = "ALLOWED (bounded)" if allow_weapon else "HARD-LOCKED OFF (CH3=1000us)"
     drive_note = "ARMED" if arm_drive else "DISARMED (run `pc-radio arm` to enable)"
+    cam_note = (
+        f"WARM ({cfg.camera.stream_width}x{cfg.camera.stream_height}@{cfg.camera.stream_fps}fps)"
+        if daemon.camera_ready
+        else "OFF (fallback fswebcam)"
+    )
     print(f"pc-radio daemon listening on {socket_path}")
     print(f"  Backend: {backend} | Drive: {drive_note} | Weapon: {weapon_note}")
-    print(f"  Max burst: move <= {max_move_s:.2f}s | settle={settle_s:.2f}s")
+    print(f"  Camera:  {cam_note} | Max burst: <= {max_move_s:.2f}s | settle={settle_s:.2f}s")
     print("  Press Ctrl-C (or flip FS-i6 SwD UP) anytime to stop safely.")
-    daemon.serve_forever()
+    try:
+        while True:
+            time.sleep(0.1)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        daemon.stop()
     print("pc-radio daemon stopped cleanly (safe neutral flushed).")
     return 0
 
@@ -174,7 +204,7 @@ def _cmd_daemon_rpc(
     payload: dict[str, object],
     socket_path: Path,
     timeout_s: float = 10.0,
-) -> tuple[int, dict[str, object]]:
+) -> tuple[int, dict[str, Any]]:
     resp = send_daemon_command(payload, socket_path=socket_path, timeout_s=timeout_s)
     return (0 if resp.get("ok") else 1), resp
 
@@ -205,12 +235,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--gpio", type=int, default=18, help="BCM GPIO pin (default: 18)")
 
     p_teleop = sub.add_parser("teleop", help="Launch interactive SSH terminal teleop")
-    p_teleop.add_argument(
-        "--backend",
-        choices=("pigpio", "mock"),
-        default="pigpio",
-        help="Transmitter backend (use 'mock' on Mac without Pi hardware)",
-    )
+    p_teleop.add_argument("--backend", choices=("pigpio", "mock"), default="pigpio")
 
     p_bench = sub.add_parser(
         "bench-test",
@@ -222,7 +247,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_bench.add_argument("--step-seconds", type=float, default=0.75)
 
-    p_snap = sub.add_parser("snap", help="Capture a USB webcam JPEG frame for AI vision")
+    p_snap = sub.add_parser("snap", help="Capture a USB webcam JPEG (~50ms warm daemon or fswebcam)")
     p_snap.add_argument(
         "output",
         nargs="?",
@@ -230,12 +255,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_SNAP_PATH,
         help=f"Output JPEG path (default: {DEFAULT_SNAP_PATH})",
     )
-    p_snap.add_argument("--brightness", type=int, default=None, help="Override V4L2 brightness")
-    p_snap.add_argument("--skip", type=int, default=None, help="Override warmup skip frames")
+    p_snap.add_argument("--brightness", type=int, default=None, help="Override V4L2 brightness (forces cold snap)")
+    p_snap.add_argument("--skip", type=int, default=None, help="Override fswebcam warmup skip frames")
 
     p_daemon = sub.add_parser(
         "daemon",
-        help="Run background 50 Hz PPM safety daemon for AI agent control (`move`, `stop`, `status`)",
+        help="Run background 50 Hz PPM + warm camera safety daemon for AI agent control",
     )
     p_daemon.add_argument("--backend", choices=("pigpio", "mock"), default="pigpio")
     p_daemon.add_argument(
@@ -249,53 +274,88 @@ def build_parser() -> argparse.ArgumentParser:
         help="Allow bounded `pc-radio weapon` bursts (default: HARD-LOCKED OFF)",
     )
     p_daemon.add_argument(
-        "--max-move-s",
-        type=float,
-        default=1.5,
-        help="Hard ceiling in seconds for any single `move` burst (default: 1.5)",
+        "--no-camera",
+        action="store_true",
+        help="Disable persistent warm ffmpeg camera inside the daemon",
     )
-    p_daemon.add_argument(
-        "--max-weapon-s",
-        type=float,
-        default=1.5,
-        help="Hard ceiling in seconds for any single `weapon` burst (default: 1.5)",
-    )
-    p_daemon.add_argument(
-        "--settle-s",
-        type=float,
-        default=0.15,
-        help="Post-move settle wait before returning so snapshots are sharp (default: 0.15)",
-    )
+    p_daemon.add_argument("--max-move-s", type=float, default=1.5)
+    p_daemon.add_argument("--max-weapon-s", type=float, default=1.5)
+    p_daemon.add_argument("--settle-s", type=float, default=0.12)
 
     p_move = sub.add_parser(
         "move",
-        help="Execute one bounded drive burst via the running daemon and auto-stop to neutral",
+        help="Execute one bounded drive burst (straight or curved arc) via daemon and auto-stop",
     )
-    p_move.add_argument(
-        "--throttle",
-        type=float,
-        default=0.0,
-        help="Forward (+1.0) to Reverse (-1.0), 0.0 = stop",
-    )
-    p_move.add_argument(
-        "--steering",
-        type=float,
-        default=0.0,
-        help="Right (+1.0) to Left (-1.0), 0.0 = straight",
-    )
-    p_move.add_argument(
-        "--seconds",
-        type=float,
-        default=0.25,
-        help="Burst duration in seconds (clamped by daemon --max-move-s, default: 0.25)",
-    )
+    p_move.add_argument("--throttle", type=float, default=0.0, help="Forward (+1) to Reverse (-1)")
+    p_move.add_argument("--steering", type=float, default=0.0, help="Right (+1) to Left (-1)")
+    p_move.add_argument("--seconds", type=float, default=0.35, help="Burst duration (default: 0.35s)")
     p_move.add_argument(
         "--snap",
         nargs="?",
         const=DEFAULT_SNAP_PATH,
         default=None,
         type=Path,
-        help="Capture a fresh JPEG immediately after stopping (default path: /tmp/battlebot_view.jpg)",
+        help="Capture a fresh warm JPEG right after stopping (default: /tmp/battlebot_view.jpg)",
+    )
+
+    p_seq = sub.add_parser(
+        "sequence",
+        help="Execute chained back-to-back curved/straight segments without pausing between them",
+    )
+    p_seq.add_argument(
+        "--moves",
+        required=True,
+        help='JSON array, e.g. \'[{"throttle":0.85,"steering":0.45,"seconds":0.6},{"throttle":0.85,"steering":0.0,"seconds":0.4}]\'',
+    )
+    p_seq.add_argument(
+        "--snap",
+        nargs="?",
+        const=DEFAULT_SNAP_PATH,
+        default=None,
+        type=Path,
+        help="Capture a fresh warm JPEG right after the sequence finishes",
+    )
+
+    p_ai = sub.add_parser(
+        "ai-drive",
+        help="Tier 2: Fast direct Gemini Interactions API vision loop (pipelined continuous driving)",
+    )
+    p_ai.add_argument(
+        "--goal",
+        default="Drive the robot in a smooth, complete 360-degree circle around the blue hexapod without colliding or leaving the camera frame.",
+        help="Natural-language driving goal",
+    )
+    p_ai.add_argument(
+        "--model",
+        default=DEFAULT_AI_MODEL,
+        help=f"Gemini model ID (default: {DEFAULT_AI_MODEL}; also try gemini-3.5-flash-lite)",
+    )
+    p_ai.add_argument("--max-steps", type=int, default=40)
+    p_ai.add_argument("--max-hold-s", type=float, default=1.2)
+    p_ai.add_argument(
+        "--step-mode",
+        action="store_true",
+        help="Stop after each burst instead of pipelined continuous driving",
+    )
+
+    p_live = sub.add_parser(
+        "live-drive",
+        help="Tier 3: Real-time streaming Gemini 4 Live (`gemini-4-live`) WebSocket video pilot",
+    )
+    p_live.add_argument(
+        "--goal",
+        default="Drive the robot in a smooth, continuous 360-degree circle around the blue hexapod without hitting it or leaving the camera view.",
+        help="Natural-language driving goal",
+    )
+    p_live.add_argument("--model", default=LIVE_MODEL, help=f"Live API model (default: {LIVE_MODEL})")
+    p_live.add_argument("--fps", type=float, default=1.5, help="Video stream FPS to Gemini Live (default: 1.5)")
+    p_live.add_argument("--max-seconds", type=float, default=90.0, help="Hard session duration cap (default: 90s)")
+    p_live.add_argument("--max-hold-s", type=float, default=1.2, help="Per-command watchdog hold cap (default: 1.2s)")
+    p_live.add_argument(
+        "--thinking",
+        choices=("minimal", "low"),
+        default="minimal",
+        help="Gemini 4 Live thinking level (minimal = lowest latency)",
     )
 
     p_weapon = sub.add_parser(
@@ -334,7 +394,15 @@ def main(argv: list[str] | None = None) -> int:
             duration_s=args.step_seconds,
         )
     if args.command == "snap":
-        return _cmd_snap(args.config, args.output, args.brightness, args.skip)
+        snap_resp = _snap_prefer_warm_daemon(
+            args.config,
+            args.output,
+            args.socket,
+            brightness=args.brightness,
+            skip_frames=args.skip,
+        )
+        print(json.dumps(snap_resp))
+        return 0 if snap_resp.get("ok") else 1
     if args.command == "daemon":
         return _cmd_daemon(
             config_path=args.config,
@@ -345,6 +413,7 @@ def main(argv: list[str] | None = None) -> int:
             max_move_s=args.max_move_s,
             max_weapon_s=args.max_weapon_s,
             settle_s=args.settle_s,
+            enable_camera=not args.no_camera,
         )
     if args.command == "move":
         code, resp = _cmd_daemon_rpc(
@@ -358,15 +427,45 @@ def main(argv: list[str] | None = None) -> int:
             timeout_s=max(10.0, args.seconds + 5.0),
         )
         if code == 0 and args.snap is not None:
-            cfg = load_robot_config(args.config)
-            snap_res = snap_camera(out_path=args.snap, camera=cfg.camera)
-            resp["snapshot"] = {
-                "path": str(snap_res.path),
-                "size_bytes": snap_res.size_bytes,
-                "elapsed_ms": snap_res.elapsed_ms,
-            }
+            resp["snapshot"] = _snap_prefer_warm_daemon(args.config, args.snap, args.socket)
         print(json.dumps(resp))
         return code
+    if args.command == "sequence":
+        moves = json.loads(args.moves)
+        code, resp = _cmd_daemon_rpc(
+            {"cmd": "sequence", "moves": moves},
+            socket_path=args.socket,
+            timeout_s=15.0,
+        )
+        if code == 0 and args.snap is not None:
+            resp["snapshot"] = _snap_prefer_warm_daemon(args.config, args.snap, args.socket)
+        print(json.dumps(resp))
+        return code
+    if args.command == "ai-drive":
+        cfg = load_robot_config(args.config)
+        run_fast_ai_driver(
+            goal=args.goal,
+            config=cfg,
+            model=args.model,
+            socket_path=args.socket,
+            max_steps=args.max_steps,
+            continuous=not args.step_mode,
+            max_hold_s=args.max_hold_s,
+        )
+        return 0
+    if args.command == "live-drive":
+        cfg = load_robot_config(args.config)
+        run_live_ai_driver(
+            goal=args.goal,
+            config=cfg,
+            model=args.model,
+            socket_path=args.socket,
+            video_fps=args.fps,
+            max_duration_s=args.max_seconds,
+            max_hold_s=args.max_hold_s,
+            thinking_level=args.thinking,
+        )
+        return 0
     if args.command == "weapon":
         code, resp = _cmd_daemon_rpc(
             {"cmd": "weapon", "level": args.level, "seconds": args.seconds},

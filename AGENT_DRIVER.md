@@ -1,80 +1,82 @@
-# AI Battlebot Driver Guide (`agy` + Gemini 4 Neon)
+# AI Battlebot Driver Guide (`agy`, Fast Gemini API & Gemini 4 Live)
 
-This guide gives the **Antigravity CLI (`agy`)** safe, closed-loop visual driving control of the battlebot through the `pc-radio` safety daemon and USB webcam (`/dev/video0`).
+`pc-radio` supports **three AI driving modes**, all sharing the same rock-solid safety daemon (`pc-radio daemon`), warm ~50 ms USB camera stream, hard weapon lock (`CH3 = 1000 µs` OFF), and physical FS-i6 **`SwD` UP** instant override.
 
 ---
 
-## 1. Launch Setup (Two SSH Terminals on the Pi 3B)
+## 0. One-Time Setup on the Pi 3B
 
-### Terminal 1 — Start the Safety Daemon (Human Operator)
-Make sure the FS-i6 is bound, **`SwD` is UP** (manual safe) while starting, then flip **`SwD` DOWN** when ready for AI driving:
+Install `ffmpeg` (for the persistent warm ~50 ms camera stream) and the `google-genai` SDK:
+```bash
+cd ~/pc-radio && git pull
+sudo apt-get install -y ffmpeg v4l-utils
+source .venv/bin/activate
+pip install -e ".[pi,ai]"
+```
+
+For **Mode B (`ai-drive`)** and **Mode C (`live-drive`)**, store your Gemini API key in a **local gitignored `.env` file** on the Pi (never commit `.env`!):
+```bash
+cat <<'EOF' > ~/pc-radio/.env
+GEMINI_API_KEY=YOUR_API_KEY_HERE
+EOF
+chmod 600 ~/pc-radio/.env
+```
+
+---
+
+## 1. Start the Safety Daemon (Terminal 1 — Always Required)
+
+Keep **`SwD` UP** on your FS-i6 while powering on the robot, start the daemon (opens both the 50 Hz PPM link AND the persistent warm `320x240` camera stream!), then flip **`SwD` DOWN** when ready:
 
 ```bash
 source ~/pc-radio/.venv/bin/activate
-pc-radio daemon --arm-drive --max-move-s 1.0
+pc-radio daemon --arm-drive --max-move-s 1.5
 ```
-* **Weapon safety:** By default, CH3 weapon is **hard-locked OFF (`1000 µs`)** inside the daemon—the AI cannot spin the weapon unless you explicitly pass `--allow-weapon`.
-* **Instant override:** Flip **`SwD` UP** on your FS-i6 (or press **`Ctrl-C`** in Terminal 1) at any moment to cut AI control immediately.
+* Confirm output prints **`Camera: WARM (320x240@15fps)`** — snaps now take **~50 ms** (~20 KB JPEG) instead of 2,000 ms (342 KB)!
+* **Weapon safety:** CH3 is **hard-locked OFF (`1000 µs`)** unless you explicitly pass `--allow-weapon`.
+* **Instant override:** Flip **`SwD` UP** on your FS-i6 (or press **`Ctrl-C`**) at any moment.
 
-### Terminal 2 — Launch `agy` with Gemini 4 Neon
+---
+
+## 2. Mode C (Fastest & Continuous!): Gemini 4 Live (`pc-radio live-drive`)
+
+Streams continuous live video (`1.5 fps`) over a persistent WebSocket to **`gemini-4-live`** (`v1beta`, `thinking_level="minimal"`) with `NON_BLOCKING` `set_drive` tool calls—so the robot **drives smoothly without stopping to think**, and you can even type live steering tweaks (`tighter circle!`, `reverse!`, `stop`) right in SSH while it drives:
+
 ```bash
-cd ~/pc-radio
-source .venv/bin/activate
-agy
+source ~/pc-radio/.venv/bin/activate
+pc-radio live-drive --goal "Drive the robot in a smooth continuous 360-degree circle around the blue hexapod without colliding or leaving the frame."
 ```
-*(Tip: Inside `agy`, use `/model` to select **Gemini 4 Neon (Low)** for faster visual driving cycles—or **Gemini 4 Hydrogen** for even lower latency.)*
 
 ---
 
-## 2. Copy-Paste Starter Prompt for `agy`
+## 3. Mode B (Fast Direct API Loop): `pc-radio ai-drive`
 
-Paste this into `agy` to let Gemini 4 Neon calibrate itself and drive around the room safely:
+Bypasses coding-agent overhead and runs a stateless structured-JSON vision loop via **`gemini-4-hydrogen`** (or `--model gemini-3.5-flash-lite`) with **pipelined continuous driving** (keeps moving on the current curved arc while the next ~0.7 s API call is in flight, protected by a fail-closed hold watchdog):
 
-> Read `AGENT_DRIVER.md` and drive the battlebot using `./.venv/bin/pc-radio`.
-> Your goal: explore the open carpet area cleanly for 8 steps without hitting chair legs, walls, books, or the camera.
-> First run `pc-radio status` and `pc-radio snap /tmp/battlebot_view.jpg`, inspect the image, do a tiny 0.20s calibration nudge forward so you see the robot's exact position and heading in frame, then navigate safely using short 0.15s–0.40s bursts with `--snap`. Always run `pc-radio stop` when finished or if you ever lose sight of the robot.
+```bash
+source ~/pc-radio/.venv/bin/activate
+pc-radio ai-drive \
+  --model gemini-4-hydrogen \
+  --goal "Drive the robot in a smooth 360-degree circle around the blue hexapod without hitting it or leaving the camera frame."
+```
+*(Add `--step-mode` if you want cautious stop-and-check bursts instead of continuous pipelining.)*
 
 ---
 
-## 3. Agent Tool Reference (Read by `agy`)
+## 4. Mode A (Upgraded `agy` CLI): Curved Arcs + Chained Sequences + Warm Snaps
 
-All commands talk to the running `pc-radio daemon` (which continuously holds 50 Hz neutral PPM between bursts and enforces hard safety limits).
+If driving via `agy` in Terminal 2 (`cd ~/pc-radio && source .venv/bin/activate && agy`), your warm daemon camera cuts every snapshot from 2.0 s to ~50 ms and shrinks uploads 15×, and `agy` can now execute **smooth curved arcs** and **multi-segment sequences**:
 
-### Inspect Status
+### Agent Tool Reference (Read by `agy`)
 ```bash
 pc-radio status
-```
-
-### Capture a Fresh Camera Frame
-```bash
 pc-radio snap /tmp/battlebot_view.jpg
-```
-Then **inspect `/tmp/battlebot_view.jpg`** using your file/image reading tool before deciding the next action.
-
-### Execute One Bounded Move (+ Immediate Follow-Up Snapshot)
-```bash
-pc-radio move --throttle <T> --steering <S> --seconds <D> --snap /tmp/battlebot_view.jpg
-```
-* `--throttle`: **`+1.0`** = full forward, **`-1.0`** = full reverse, **`0.0`** = none (note: carpet friction usually needs `0.6–1.0`).
-* `--steering`: **`+1.0`** = turn right, **`-1.0`** = turn left, **`0.0`** = straight (skid-steering on carpet usually needs `0.75–1.0` for crisp turns).
-* `--seconds`: Burst duration in seconds. **Use short bursts (`0.15`–`0.40` s)** for nimble, controllable steps. The daemon automatically returns drive to neutral and pauses briefly to settle before taking the `--snap` photo.
-* After every `move --snap`, **read `/tmp/battlebot_view.jpg` again** to verify what actually moved before issuing the next command!
-
-### Emergency Stop / Disarm
-```bash
+pc-radio move --throttle 0.85 --steering 0.45 --seconds 0.70 --snap /tmp/battlebot_view.jpg
+pc-radio sequence --moves '[{"throttle":0.85,"steering":0.5,"seconds":0.6},{"throttle":0.85,"steering":0.3,"seconds":0.5}]' --snap /tmp/battlebot_view.jpg
 pc-radio stop
 ```
-Immediately latches `ESTOP` (CH1=`1500 µs`, CH2=`1500 µs`, CH3=`1000 µs` OFF).
 
----
-
-## 4. Visual Driving Rules for the AI Agent
-
-1. **Always Look First, Move Second:** Never issue blind multi-step sequences—snap, inspect, execute ONE bounded burst with `--snap`, and re-inspect.
-2. **Self-Calibrate on Turn 1:** Compare the baseline photo against a small **`--throttle 0.85 --steering 0.0 --seconds 0.20`** nudge to learn:
-   - Where the robot is in the frame (if using a stationary camera),
-   - Which direction corresponds to forward vs. left/right from the camera's viewpoint, and
-   - How far a 0.20 s burst moves across the carpet.
-3. **Stay Safe & In Frame:** Keep clear of furniture legs, cords, walls, and the camera itself. If the robot gets close to an obstacle or edge of frame, reverse or turn away in short 0.15–0.25 s bursts.
-4. **Never Touch the Weapon:** Do not call `pc-radio weapon` unless explicitly instructed by the human operator.
-5. **Clean Finish:** Always end your run with `pc-radio disarm` (or `pc-radio stop`) and summarize what you saw and where the robot ended up.
+### Visual Driving Rules for `agy`
+1. **Prefer Smooth Curved Arcs Over Micro-Taps:** Combine `--throttle` (0.7–1.0) and `--steering` (±0.35 to ±0.85) for `0.45`–`0.90 s` arcs—or chain 2–3 segments with `pc-radio sequence`—so the robot glides smoothly instead of stuttering every 0.20 s.
+2. **Self-Calibrate on Turn 1:** Compare the baseline snap against one short forward arc (`--throttle 0.85 --steering 0.0 --seconds 0.30 --snap`) to verify heading and steering direction from the camera viewpoint.
+3. **Always Inspect After Each Action:** Read `/tmp/battlebot_view.jpg` after every `move --snap` / `sequence --snap`, stay clear of walls/obstacles/frame edges, never touch the weapon, and finish with `pc-radio stop`.

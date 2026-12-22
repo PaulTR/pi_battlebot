@@ -28,8 +28,12 @@ max_weapon_scale = 1.0    # Hard cap on CH3 weapon (adjust live with [ / ])
 device = "/dev/video0"
 width = 640
 height = 480
+stream_width = 320        # Fast ~20 KB JPEGs for warm daemon snaps, Gemini API & Live API
+stream_height = 240
+stream_fps = 15           # Persistent ffmpeg camera stream (snaps in ~50 ms vs 2000 ms!)
+jpeg_quality = 7          # ffmpeg mjpeg qscale (2=highest, 7=crisp ~20 KB)
 palette = "YUYV"          # Bypasses fswebcam MJPEG decoder black-frame bug
-skip_frames = 20          # Lets auto-exposure settle before capturing
+skip_frames = 20          # Fallback fswebcam warmup frames (unused when warm camera is running)
 brightness = 80           # Verified clear lighting for downstairs arena carpet & black bot
 gain = 20                 # Mild shadow lift without blowing out highlights
 backlight_compensation = 1

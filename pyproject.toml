@@ -12,6 +12,7 @@ dependencies = []
 
 [project.optional-dependencies]
 pi = ["pigpio>=1.78"]
+ai = ["google-genai>=3.8.0"]
 dev = ["pytest>=8.0"]
 
 [project.scripts]

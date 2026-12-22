@@ -8,7 +8,7 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 echo "==> Updating apt and installing base packages..."
 sudo apt-get update
-sudo apt-get install -y python3-venv python3-full fswebcam
+sudo apt-get install -y python3-venv python3-full fswebcam ffmpeg v4l-utils
 
 PIGPIO_CANDIDATE="$(apt-cache policy pigpio 2>/dev/null | awk '/Candidate:/ {print $2}')"
 if [[ -n "${PIGPIO_CANDIDATE}" && "${PIGPIO_CANDIDATE}" != "(none)" ]]; then
@@ -58,9 +58,9 @@ python3 -m venv --system-site-packages "${REPO_DIR}/.venv"
 # shellcheck disable=SC1091
 source "${REPO_DIR}/.venv/bin/activate"
 
-echo "==> Installing pc-radio..."
+echo "==> Installing pc-radio (with Pi + Gemini AI extras)..."
 pip install --upgrade pip
-pip install -e "${REPO_DIR}[pi]"
+pip install -e "${REPO_DIR}[pi,ai]"
 
 echo "==> Verifying pigpiod connectivity..."
 pc-radio check-pi
