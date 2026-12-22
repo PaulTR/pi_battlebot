@@ -20,9 +20,9 @@ from pc_radio.frontends.vision_guard import ArenaTracker, DriveGuardrail, Marker
 # BidiGenerateContent WebSockets (drop-in upgrade over `gemini-4-live`, supporting
 # `thinking_level="minimal"`, proactive video, and NON_BLOCKING tool calls).
 LIVE_MODEL = "gemini-live-1"
-DEFAULT_LIVE_MAX_THROTTLE = 0.75
-DEFAULT_LIVE_MAX_STEERING = 0.50
-DEFAULT_LIVE_MAX_HOLD_S = 0.55
+DEFAULT_LIVE_MAX_THROTTLE = 0.85
+DEFAULT_LIVE_MAX_STEERING = 0.90
+DEFAULT_LIVE_MAX_HOLD_S = 0.32
 
 
 def build_live_tool_declarations(types_mod: Any) -> list[Any]:
@@ -48,12 +48,12 @@ def build_live_tool_declarations(types_mod: Any) -> list[Any]:
                     "description": (
                         "Top-down rotation: +1.0 = CLOCKWISE (turns right from robot's front), "
                         "-1.0 = COUNTER-CLOCKWISE (turns left from robot's front), 0.0 = straight. "
-                        "Note: ±0.85 for 0.35s spins ~180 deg, so use gentle ±0.20..±0.45 for smooth arcs."
+                        "CARPET RULE: ±0.45 stalls! Use firm ±0.85 with short hold_seconds=0.12-0.16s for turns."
                     ),
                 },
                 "hold_seconds": {
                     "type": "NUMBER",
-                    "description": "Watchdog auto-stop timeout in seconds (0.15 to 0.55, default 0.35).",
+                    "description": "Short watchdog burst in seconds (0.12-0.18s for turns, 0.16-0.26s for forward steps).",
                 },
                 "note": {
                     "type": "STRING",
@@ -107,10 +107,9 @@ def build_live_system_instruction(goal: str) -> str:
         "- NEVER equate steering sign with screen-left/screen-right! First identify the robot's FRONT "
         "(sloped wedge / colored front tape marker, or direction of positive-throttle motion), then "
         "choose CLOCKWISE (+) or COUNTER-CLOCKWISE (-) to rotate its nose toward the desired path.\n"
-        "- Turn rate is FAST: `throttle=0, steering=+0.85` for `0.35s` spins ~180 degrees (~500 deg/s). "
-        "On carpet, high steering combined with forward throttle stalls the inner wheel and whips wildly! "
-        "Prefer brief spot-turns (`throttle=0, steering=±0.35..±0.48, hold_seconds=0.20`) to aim, "
-        "or gentle arcs (`throttle=0.60..0.75, steering=±0.15..±0.30, hold_seconds=0.35..0.50`).\n"
+        "- CARPET TORQUE PHYSICS (BENCH-MEASURED): weak steering (±0.40..±0.55) STALLS on carpet! "
+        "Use FIRM torque with SHORT pulses: spot-turn `throttle=0, steering=±0.85, hold_seconds=0.12..0.16` "
+        "(~45-75 deg), forward step `throttle=0.80, steering=0.0, hold_seconds=0.16..0.22`.\n"
         "- A local safety guardrail monitors the camera and may clamp/override commands near frame edges "
         "or obstacles; follow any [GUARDRAIL] or [TELEMETRY] messages immediately.\n"
         "DRIVING RULES:\n"
@@ -255,7 +254,7 @@ async def _run_live_session_async(
                                 if fc.name == "set_drive":
                                     raw_thr = max(-1.0, min(1.0, float(args.get("throttle", 0.0))))
                                     raw_ste = max(-1.0, min(1.0, float(args.get("steering", 0.0))))
-                                    raw_hold = max(0.15, min(max_hold_s, float(args.get("hold_seconds", 0.35))))
+                                    raw_hold = max(0.10, min(max_hold_s, float(args.get("hold_seconds", 0.22))))
                                     note = str(args.get("note", ""))
 
                                     if enable_guard:

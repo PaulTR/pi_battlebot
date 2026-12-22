@@ -44,19 +44,19 @@ def _render_synthetic_arena(
                     buf[i : i + 3] = bytes(rgb)
 
     if obstacle_pos is not None:
-        paint_disk(obstacle_pos[0], obstacle_pos[1], 7.0, (55, 115, 185))
+        paint_disk(obstacle_pos[0], obstacle_pos[1], 14.0, (55, 115, 185))
         if stray_hexapod_brass:
-            # Small 2-pixel brass reflection inside the blue hexapod (must NOT fool yellow tracker!)
-            paint_disk(obstacle_pos[0] + 0.02, obstacle_pos[1] + 0.02, 1.0, (185, 155, 70))
+            # Small 4-pixel brass reflection inside the blue hexapod (must NOT fool yellow tracker!)
+            paint_disk(obstacle_pos[0] + 0.02, obstacle_pos[1] + 0.02, 1.5, (185, 155, 70))
 
     if robot_pos is not None:
         rx, ry = robot_pos
-        paint_disk(rx, ry, 4.5, (22, 22, 24))
+        paint_disk(rx, ry, 9.0, (22, 22, 24))
         if include_yellow_tape:
             rad = math.radians(heading_deg)
             tx = rx + 0.055 * math.cos(rad)
             ty = ry + 0.075 * math.sin(rad)
-            paint_disk(tx, ty, 2.0, (240, 220, 40))
+            paint_disk(tx, ty, 3.5, (240, 220, 40))
 
     return bytes(buf)
 
@@ -153,18 +153,18 @@ def test_obstacle_guard_blocks_head_on_collision() -> None:
 def test_overshoot_damping_veer_auto_trim_wrong_way_and_stall() -> None:
     guard = DriveGuardrail()
 
-    # 1) OVERSHOT_TURN -> steering_scale automatically reduced
+    # 1) OVERSHOT_TURN -> duration_scale automatically shortened (keeps carpet breakaway torque!)
     guard.observe(ArenaObservation(robot_detected=True, robot_x=0.50, robot_y=0.70, heading_deg=0.0))
-    cmd1 = guard.filter_command(throttle=0.0, steering=0.45, duration_s=0.30)
+    cmd1 = guard.filter_command(throttle=0.0, steering=0.85, duration_s=0.18)
     guard.record_executed(cmd1)
     rep1 = guard.observe(
         ArenaObservation(robot_detected=True, robot_x=0.50, robot_y=0.70, heading_deg=95.0)
     )
     assert "OVERSHOT_TURN" in rep1.errors
-    assert guard.steering_scale < 1.0
+    assert guard.duration_scale < 1.0
 
     # 2) VEER_DRIFT during straight forward drive -> learns negative steering_trim to counter CW drift
-    cmd2 = guard.filter_command(throttle=0.65, steering=0.0, duration_s=0.30)
+    cmd2 = guard.filter_command(throttle=0.80, steering=0.0, duration_s=0.20)
     guard.record_executed(cmd2)
     rep2 = guard.observe(
         ArenaObservation(robot_detected=True, robot_x=0.50, robot_y=0.62, heading_deg=125.0)
@@ -172,27 +172,28 @@ def test_overshoot_damping_veer_auto_trim_wrong_way_and_stall() -> None:
     assert "VEER_DRIFT" in rep2.errors
     assert guard.steering_trim < 0.0
     # Next straight command automatically receives counter-steering trim!
-    cmd_trimmed = guard.filter_command(throttle=0.65, steering=0.0, duration_s=0.30)
+    cmd_trimmed = guard.filter_command(throttle=0.80, steering=0.0, duration_s=0.20)
     assert cmd_trimmed.steering == pytest.approx(guard.steering_trim, abs=0.01)
 
     # 3) WRONG_TURN_DIRECTION alert when spot-turn rotates opposite to commanded sign
     guard.steering_trim = 0.0
-    cmd3 = guard.filter_command(throttle=0.0, steering=0.45, duration_s=0.25)
+    cmd3 = guard.filter_command(throttle=0.0, steering=0.85, duration_s=0.15)
     guard.record_executed(cmd3)
     rep3 = guard.observe(
         ArenaObservation(robot_detected=True, robot_x=0.50, robot_y=0.62, heading_deg=95.0)
     )
     assert "WRONG_TURN_DIRECTION" in rep3.errors
 
-    # 4) STALLED detector gently nudges damped gain back up
-    scale_before = guard.steering_scale
-    cmd4 = guard.filter_command(throttle=0.65, steering=0.0, duration_s=0.25)
+    # 4) STALLED detector gently nudges duration_scale back up & advises firmer torque on weak turns
+    dur_before = guard.duration_scale
+    cmd4 = guard.filter_command(throttle=0.0, steering=0.45, duration_s=0.16)
     guard.record_executed(cmd4)
     rep4 = guard.observe(
         ArenaObservation(robot_detected=True, robot_x=0.50, robot_y=0.62, heading_deg=96.0)
     )
     assert "STALLED" in rep4.errors
-    assert guard.steering_scale > scale_before
+    assert guard.duration_scale > dur_before
+    assert "0.85" in rep4.advisory
 
 
 def test_target_lost_stops_robot_safely() -> None:

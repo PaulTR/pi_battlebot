@@ -33,8 +33,8 @@ from typing import Literal
 
 MarkerColor = Literal["yellow", "orange", "green", "none"]
 
-TRACK_W = 80
-TRACK_H = 60
+TRACK_W = 160
+TRACK_H = 120
 
 
 def wrap_angle_deg(angle_deg: float) -> float:
@@ -161,12 +161,20 @@ def _cluster_radius(
 
 def _is_marker_pixel(r: int, g: int, b: int, color: MarkerColor) -> bool:
     if color == "yellow":
-        # Bright yellow tape (high yellow chroma vs dull brown/brass hexapod brackets)
-        return r >= 135 and g >= 120 and (r - b) >= 58 and (g - b) >= 48 and abs(r - g) <= 55
+        # Bright or indoor-lit yellow tape (handles yellow electrical/masking/painter's tape
+        # while still rejecting neutral grey carpet and blue hexapod)
+        return (
+            r >= 105
+            and g >= 95
+            and (r - b) >= 32
+            and (g - b) >= 24
+            and r >= int(g * 0.75)
+            and g >= int(r * 0.68)
+        )
     if color == "orange":
-        return r >= 145 and 55 <= g <= 185 and b <= 105 and (r - b) >= 65 and (r - g) >= 20
+        return r >= 135 and 55 <= g <= 190 and b <= 110 and (r - b) >= 55 and (r - g) >= 18
     if color == "green":
-        return g >= 115 and (g - r) >= 28 and (g - b) >= 28
+        return g >= 105 and (g - r) >= 24 and (g - b) >= 24
     return False
 
 
@@ -263,33 +271,35 @@ class ArenaTracker:
             obs_radius = max(0.09, _cluster_radius(merged_blue, ox, oy, width, height))
             obs_px = len(merged_blue)
 
-        # 2) Dark pixels (candidate black robot chassis) — ignore 1-pixel frame border noise
+        # 2) Dark pixels (candidate black robot chassis) — ignore 2-pixel frame border noise
+        #    and exclude the FULL blue hexapod footprint so hexapod servo legs never hijack tracking!
         dark_thresh = max(28, med_luma - 38)
+        obs_dark_excl_r = max(0.20, obs_radius * 1.45) if obs_detected else 0.0
         dark_set: set[tuple[int, int]] = set()
         dark_outside_obs: list[tuple[int, int]] = []
-        for y in range(1, height - 1):
+        for y in range(2, height - 2):
             row_off = y * width
-            for x in range(1, width - 1):
+            for x in range(2, width - 2):
                 if lumas[row_off + x] < dark_thresh:
                     pt = (x, y)
                     dark_set.add(pt)
                     if not obs_detected or ox is None or oy is None:
                         dark_outside_obs.append(pt)
-                    elif math.hypot(x / width - ox, y / height - oy) > max(0.13, obs_radius * 0.95):
+                    elif math.hypot(x / width - ox, y / height - oy) > obs_dark_excl_r:
                         dark_outside_obs.append(pt)
 
-        # 3) Front tape marker — prefer the vivid marker cluster adjacent to dark robot pixels
+        # 3) Front tape marker — prefer the marker cluster adjacent to dark robot pixels
         #    OUTSIDE the blue hexapod's footprint (ignores brass/gold brackets on the hexapod!)
         marker_detected = False
         mx: float | None = None
         my: float | None = None
         marker_px = 0
-        obs_excl_r = max(0.15, obs_radius * 1.45) if obs_detected else 0.0
+        obs_excl_r = max(0.18, obs_radius * 1.45) if obs_detected else 0.0
         marker_comps = [c for c in _connected_components(marker_pts) if len(c) >= 2]
         if marker_comps:
             best_comp: list[tuple[int, int]] | None = None
             best_score = -1.0
-            for comp in marker_comps[:8]:
+            for comp in marker_comps[:10]:
                 cx, cy = _centroid(comp, width, height)
                 inside_obs = (
                     obs_detected
@@ -298,16 +308,21 @@ class ArenaTracker:
                     and math.hypot(cx - ox, cy - oy) < obs_excl_r
                 )
                 # Reject small stray brass/wire highlights sitting on the blue hexapod itself
-                if inside_obs and len(comp) < 12:
+                if inside_obs and len(comp) < 20:
                     continue
                 px_x = int(round(cx * width))
                 px_y = int(round(cy * height))
+                win = max(8, width // 10)
                 nearby_dark = 0
-                for ny in range(max(1, px_y - 8), min(height - 1, px_y + 9)):
-                    for nx in range(max(1, px_x - 8), min(width - 1, px_x + 9)):
+                for ny in range(max(2, px_y - win), min(height - 2, px_y + win + 1)):
+                    for nx in range(max(2, px_x - win), min(width - 2, px_x + win + 1)):
                         if (nx, ny) in dark_set:
                             nearby_dark += 1
-                score = len(comp) * (1.0 + 0.15 * min(nearby_dark, 40))
+                # Require at least a handful of dark robot pixels nearby so random floor/furniture
+                # yellow patches can't fool the tracker
+                if nearby_dark < 6 and len(comp) < 15:
+                    continue
+                score = len(comp) * (1.0 + 0.10 * min(nearby_dark, 120))
                 if score > best_score:
                     best_score = score
                     best_comp = comp
@@ -327,14 +342,16 @@ class ArenaTracker:
             # Find dark robot chassis pixels in a local window around the front tape
             px_x = int(round(mx * width))
             px_y = int(round(my * height))
+            local_win = max(12, width // 7)
             local_dark = [
                 (nx, ny)
-                for ny in range(max(1, px_y - 11), min(height - 1, px_y + 12))
-                for nx in range(max(1, px_x - 11), min(width - 1, px_x + 12))
+                for ny in range(max(2, px_y - local_win), min(height - 2, px_y + local_win + 1))
+                for nx in range(max(2, px_x - local_win), min(width - 2, px_x + local_win + 1))
                 if (nx, ny) in dark_set
             ]
             local_comps = _connected_components(local_dark)
-            if local_comps and len(local_comps[0]) >= 6:
+            min_local_px = max(10, (width * height) // 900)
+            if local_comps and len(local_comps[0]) >= min_local_px:
                 dc = local_comps[0]
                 bx, by = _centroid(dc, width, height)
                 chassis_px = len(dc)
@@ -351,7 +368,8 @@ class ArenaTracker:
         else:
             # Fallback: track largest dark robot chassis blob outside the blue obstacle
             dark_comps = _connected_components(dark_outside_obs)
-            if dark_comps and len(dark_comps[0]) >= 12:
+            min_dark_px = max(16, (width * height) // 500)
+            if dark_comps and len(dark_comps[0]) >= min_dark_px:
                 dc = dark_comps[0]
                 rx, ry = _centroid(dc, width, height)
                 chassis_px = len(dc)
@@ -412,17 +430,24 @@ class GuardedCommand:
 
 @dataclass
 class DriveGuardrail:
-    """Closed-loop error detector, adaptive damper/trimmer, and frame-edge/obstacle safety guard."""
+    """Closed-loop error detector, pulse-width damper/trimmer, and frame-edge/obstacle safety guard.
 
-    max_throttle: float = 0.75
-    max_steering: float = 0.50
-    max_hold_s: float = 0.50
+    Key carpet physics: small combat bots need FIRM breakaway torque (`0.75-0.90`) to overcome
+    carpet static friction (weak `0.45-0.50` spot-turns stall!). Therefore we keep high torque caps
+    and damp overshoot by shortening PULSE DURATION rather than starving motor torque.
+    """
+
+    max_throttle: float = 0.85
+    max_steering: float = 0.90
+    max_hold_s: float = 0.28
+    max_turn_s: float = 0.18
     edge_margin: float = 0.14
     hard_edge_margin: float = 0.08
     obstacle_clearance: float = 0.07
     max_lost_frames: int = 2
 
-    # Adaptive runtime state
+    # Adaptive runtime state (scales pulse DURATION on overshoot instead of starving carpet torque!)
+    duration_scale: float = 1.0
     steering_scale: float = 1.0
     throttle_scale: float = 1.0
     steering_trim: float = 0.0
@@ -488,27 +513,27 @@ class DriveGuardrail:
                 d_heading = round(wrap_angle_deg(obs.heading_deg - prev.heading_deg), 1)
 
             if cmd is not None and not cmd.overridden:
-                # 1) Overshoot / wild spin detector -> auto-damp steering gain!
+                # 1) Overshoot / wild spin detector -> shorten PULSE DURATION (don't starve torque!)
                 if d_heading is not None and abs(d_heading) > 65.0:
                     self.overshoot_count += 1
-                    self.steering_scale = max(0.45, round(self.steering_scale * 0.78, 3))
+                    self.duration_scale = max(0.50, round(self.duration_scale * 0.80, 3))
                     errors.append("OVERSHOT_TURN")
                     advisories.append(
-                        f"Turned {d_heading:+.0f}° in {cmd.duration_s:.2f}s (too fast); "
-                        f"auto-damped steering_scale={self.steering_scale:.2f}."
+                        f"Turned {d_heading:+.0f}° in {cmd.duration_s:.2f}s (too far); "
+                        f"auto-shortened duration_scale={self.duration_scale:.2f} (keep firm torque, shorter pulse)."
                     )
                 if dist > 0.22:
-                    self.throttle_scale = max(0.60, round(self.throttle_scale * 0.85, 3))
+                    self.duration_scale = max(0.50, round(self.duration_scale * 0.82, 3))
                     errors.append("OVERSHOT_DISTANCE")
                     advisories.append(
                         f"Moved {dist:.2f} frame-widths in one step; "
-                        f"auto-damped throttle_scale={self.throttle_scale:.2f}."
+                        f"auto-shortened duration_scale={self.duration_scale:.2f}."
                     )
 
                 # 2) Wrong turn sign detector (only on mostly-spot turns so forward curves don't false-trigger)
                 if (
                     d_heading is not None
-                    and abs(cmd.steering) >= 0.18
+                    and abs(cmd.steering) >= 0.25
                     and abs(cmd.throttle) <= 0.35
                     and abs(d_heading) >= 18.0
                     and (cmd.steering * d_heading) < 0
@@ -536,20 +561,25 @@ class DriveGuardrail:
                         f"adjusted auto steering_trim={self.steering_trim:+.2f}."
                     )
 
-                # 4) Carpet friction stall detector -> gently recover damped gains
+                # 4) Carpet friction stall detector -> nudge duration/gain up & advise firm torque!
                 if (
-                    cmd.duration_s >= 0.18
-                    and (abs(cmd.throttle) >= 0.45 or abs(cmd.steering) >= 0.35)
+                    cmd.duration_s >= 0.12
+                    and (abs(cmd.throttle) >= 0.35 or abs(cmd.steering) >= 0.35)
                     and dist < 0.015
                     and (d_heading is None or abs(d_heading) < 7.0)
                 ):
                     self.stall_count += 1
-                    self.throttle_scale = min(1.0, round(self.throttle_scale + 0.08, 3))
-                    self.steering_scale = min(1.0, round(self.steering_scale + 0.08, 3))
+                    self.duration_scale = min(1.15, round(self.duration_scale + 0.10, 3))
                     errors.append("STALLED")
-                    advisories.append(
-                        "Robot barely moved (carpet stiction); nudged gain back up and try a firmer pulse."
-                    )
+                    if abs(cmd.throttle) < 0.2 and abs(cmd.steering) < 0.75:
+                        advisories.append(
+                            f"Spot-turn stalled at steering={cmd.steering:+.2f} (below carpet stiction); "
+                            "use FIRM steering (±0.85) with a SHORT pulse (0.12-0.16s)!"
+                        )
+                    else:
+                        advisories.append(
+                            "Robot barely moved (carpet stiction); use firm torque (0.80-0.90) with a slightly longer pulse."
+                        )
 
         if self.ever_locked and self.lost_frames >= self.max_lost_frames:
             errors.append("TARGET_LOST")
@@ -591,23 +621,22 @@ class DriveGuardrail:
                 flags=("TARGET_LOST",),
             )
 
-        # 1) Adaptive gain + carpet steering trim + hard AI speed/duration clamps
-        raw_dur = max(0.12, min(self.max_hold_s, float(duration_s)))
+        # 1) Hard AI torque clamps + pulse-width duration scaling (keeps carpet breakaway torque!)
         thr = max(-self.max_throttle, min(self.max_throttle, float(throttle) * self.throttle_scale))
         ste_cmd = float(steering) * self.steering_scale
         if abs(thr) >= 0.25 and self.steering_trim != 0.0:
             ste_cmd += self.steering_trim
         ste = max(-self.max_steering, min(self.max_steering, ste_cmd))
 
-        # Prevent differential-drive carpet wheel-lockup: when driving forward with steering,
-        # keep steering modest relative to throttle so the inner wheel doesn't stall completely
-        if abs(thr) >= 0.45 and abs(ste) > 0.35:
-            ste = math.copysign(0.35, ste)
-            flags.append("ARC_STEER_CLAMP")
+        is_spot_turn = abs(thr) < 0.20 and abs(ste) >= 0.25
+        dur_cap = min(self.max_hold_s, self.max_turn_s) if is_spot_turn else self.max_hold_s
+        raw_dur = max(0.10, min(dur_cap, float(duration_s) * self.duration_scale))
+        if is_spot_turn and float(duration_s) > self.max_turn_s:
+            flags.append("SPOT_TURN_DUR_CAP")
 
         heading = self.effective_heading(cur)
 
-        # 2) Frame-edge safety geofence + active turn-back-to-center recovery
+        # 2) Frame-edge safety geofence + active turn-back-to-center recovery (using firm carpet torque!)
         if cur is not None and cur.robot_detected and cur.robot_x is not None and cur.robot_y is not None:
             margin = cur.min_edge_margin
             if margin is not None and margin < self.edge_margin:
@@ -623,9 +652,9 @@ class DriveGuardrail:
                         if margin < self.hard_edge_margin and abs(err_to_center) > 125.0:
                             # Facing straight into the edge -> brief controlled reverse first!
                             return GuardedCommand(
-                                throttle=round(-min(0.60, self.max_throttle), 3),
+                                throttle=round(-min(0.80, self.max_throttle), 3),
                                 steering=0.0,
-                                duration_s=min(0.25, self.max_hold_s),
+                                duration_s=min(0.18, self.max_hold_s),
                                 overridden=True,
                                 reason=(
                                     f"EDGE_GUARD: at ({cur.robot_x:.2f},{cur.robot_y:.2f}) facing edge "
@@ -633,10 +662,10 @@ class DriveGuardrail:
                                 ),
                                 flags=("EDGE_GUARD", "AUTO_REVERSE"),
                             )
-                        # Rotate shortest way (CW if err_to_center > 0 else CCW) back toward center!
+                        # Rotate shortest way (CW if err_to_center > 0 else CCW) with firm breakaway torque!
                         turn_sign = 1.0 if err_to_center >= 0 else -1.0
-                        turn_mag = min(0.42, self.max_steering) * self.steering_scale
-                        turn_dur = min(0.22, self.max_hold_s)
+                        turn_mag = min(0.85, self.max_steering)
+                        turn_dur = min(0.14, self.max_turn_s)
                         direction = "CW" if turn_sign > 0 else "CCW"
                         return GuardedCommand(
                             throttle=0.0,
@@ -650,12 +679,12 @@ class DriveGuardrail:
                             flags=("EDGE_GUARD", "AUTO_TURN_CENTER"),
                         )
                 elif thr > 0:
-                    # Heading unknown near edge -> disallow blind forward blast; allow cautious reverse/turn
+                    # Heading unknown near edge -> disallow blind forward blast; allow cautious reverse
                     self.edge_interventions += 1
                     return GuardedCommand(
-                        throttle=round(-min(0.55, self.max_throttle), 3),
+                        throttle=round(-min(0.75, self.max_throttle), 3),
                         steering=0.0,
-                        duration_s=min(0.22, self.max_hold_s),
+                        duration_s=min(0.18, self.max_hold_s),
                         overridden=True,
                         reason=(
                             f"EDGE_GUARD: near edge ({cur.robot_x:.2f},{cur.robot_y:.2f}) "
@@ -684,22 +713,22 @@ class DriveGuardrail:
                     self.obstacle_interventions += 1
                     if obs_dist < cur.obstacle_radius + 0.03:
                         return GuardedCommand(
-                            throttle=round(-min(0.55, self.max_throttle), 3),
+                            throttle=round(-min(0.75, self.max_throttle), 3),
                             steering=0.0,
-                            duration_s=min(0.22, self.max_hold_s),
+                            duration_s=min(0.18, self.max_hold_s),
                             overridden=True,
                             reason=f"OBSTACLE_GUARD: dist={obs_dist:.2f} too close; backing off",
                             flags=("OBSTACLE_GUARD", "AUTO_REVERSE"),
                         )
-                    # Turn away tangentially from obstacle
+                    # Turn away tangentially from obstacle with firm breakaway torque + brief pulse
                     turn_sign = 1.0
                     if heading is not None:
                         rel = wrap_angle_deg(to_obs_deg - heading)
                         turn_sign = -1.0 if rel >= 0 else 1.0
                     return GuardedCommand(
                         throttle=0.0,
-                        steering=round(turn_sign * min(0.42, self.max_steering) * self.steering_scale, 3),
-                        duration_s=min(0.20, self.max_hold_s),
+                        steering=round(turn_sign * min(0.85, self.max_steering), 3),
+                        duration_s=min(0.14, self.max_turn_s),
                         overridden=True,
                         reason=f"OBSTACLE_GUARD: dist={obs_dist:.2f} heading into obstacle; turning away",
                         flags=("OBSTACLE_GUARD", "AUTO_AVOID"),
@@ -770,8 +799,8 @@ class DriveGuardrail:
             )
 
         lines.append(
-            f"  - Active guardrail gains: steer_scale={self.steering_scale:.2f}, "
-            f"throttle_scale={self.throttle_scale:.2f}, auto_trim={self.steering_trim:+.2f}"
+            f"  - Active guardrail state: dur_scale={self.duration_scale:.2f}, "
+            f"auto_trim={self.steering_trim:+.2f}"
         )
 
         if rep.errors:

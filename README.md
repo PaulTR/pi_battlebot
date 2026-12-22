@@ -241,8 +241,8 @@ pc-radio track-check
 ```
 
 Both `ai-drive` and `live-drive` include a built-in **closed-loop visual guardrail** (`--marker-color yellow`, disable with `--no-guard`) that:
-* Clamps AI throttle (`0.75`), steering (`0.50`), and single-move duration (`0.50 s`) so one command can't whip off-camera.
-* Detects **overspun turns** (`OVERSHOT_TURN` → auto-damps steering gain), **straight-line veer/drift** (`VEER_DRIFT` → learns bounded auto steering trim), **carpet stalls** (`STALLED`), and **wrong turn sign**.
+* Clamps single-move duration (`0.28 s` forward / `0.18 s` spot-turn) while keeping **firm carpet breakaway torque** (`0.85` throttle / `0.90` steering) so turns never stall on carpet and never whip off-camera.
+* Detects **overspun turns / jumps** (`OVERSHOT_TURN` / `OVERSHOT_DISTANCE` → auto-shortens pulse duration instead of starving torque), **straight-line veer/drift** (`VEER_DRIFT` → learns bounded auto steering trim), **carpet stalls** (`STALLED`), and **wrong turn sign**.
 * Enforces a **frame-edge geofence** (`EDGE_GUARD`) and **obstacle avoidance** (`OBSTACLE_GUARD`) that automatically stops, reverses, or turns back toward the center—and halts immediately if the robot leaves camera view (`TARGET_LOST`).
 
 #### Tier 2 — Fast Closed-Loop Direct API (`ai-drive`, recommended first!)

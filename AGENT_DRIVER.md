@@ -46,8 +46,8 @@ source ~/pc-radio/.venv/bin/activate
 pc-radio track-check
 ```
 Both `ai-drive` and `live-drive` automatically run this closed-loop guardrail (`--marker-color yellow`), providing:
-* **Hard AI speed/turn caps** (`--max-throttle 0.75`, `--max-steering 0.50`, `--max-hold-s 0.50`) to prevent carpet inner-wheel lockup and runaway blasts.
-* **Real-time error detection & self-correction:** `OVERSHOT_TURN` (auto-damps steering gain), `VEER_DRIFT` (learns bounded auto steering trim), `WRONG_TURN_DIRECTION`, `STALLED`, `EDGE_GUARD` (auto-reverses/turns back to center near camera edges), `OBSTACLE_GUARD`, and `TARGET_LOST` (instant safe stop).
+* **Firm carpet torque + short-pulse caps** (`--max-throttle 0.85`, `--max-steering 0.90`, `--max-hold-s 0.28`, spot-turn cap `0.18 s`) so turns always break carpet stiction without whipping off-camera.
+* **Real-time error detection & self-correction:** `OVERSHOT_TURN` / `OVERSHOT_DISTANCE` (auto-shortens pulse duration without starving torque), `VEER_DRIFT` (learns bounded auto steering trim), `WRONG_TURN_DIRECTION`, `STALLED`, `EDGE_GUARD` (auto-reverses/turns back to center with firm torque near camera edges), `OBSTACLE_GUARD`, and `TARGET_LOST` (instant safe stop).
 
 ---
 

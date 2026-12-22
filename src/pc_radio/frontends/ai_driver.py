@@ -23,9 +23,9 @@ from pc_radio.frontends.vision_guard import (
 
 DEFAULT_AI_MODEL = "gemini-helium"
 DEFAULT_AI_THINKING_LEVEL = "minimal"
-DEFAULT_AI_MAX_THROTTLE = 0.75
-DEFAULT_AI_MAX_STEERING = 0.50
-DEFAULT_AI_MAX_HOLD_S = 0.50
+DEFAULT_AI_MAX_THROTTLE = 0.85
+DEFAULT_AI_MAX_STEERING = 0.90
+DEFAULT_AI_MAX_HOLD_S = 0.28
 
 
 def resolve_ai_thinking_level(model: str, thinking_level: str) -> str:
@@ -54,13 +54,13 @@ DRIVE_DECISION_SCHEMA: dict[str, Any] = {
             "description": (
                 "Top-down yaw rotation: +1.0 = CLOCKWISE (turns right from robot's front), "
                 "-1.0 = COUNTER-CLOCKWISE (turns left from robot's front), 0.0 = straight. "
-                "Bench calibration: throttle=0, steering=±0.85 for 0.35s spins ~180 deg; "
-                "use gentle ±0.20..±0.45 with throttle for smooth arcs."
+                "CARPET RULE: weak spot-turns (±0.40..±0.50) STALL! Use FIRM torque (±0.80..±0.90) "
+                "with SHORT duration (0.10-0.16s) for clean 45-75 deg turns."
             ),
         },
         "duration_s": {
             "type": "number",
-            "description": "Duration / hold window in seconds (0.15 to 0.50; keep turns brief 0.15-0.25s).",
+            "description": "Short crisp burst in seconds (0.10-0.16s for turns, 0.14-0.24s for forward steps).",
         },
         "phase": {
             "type": "string",
@@ -133,10 +133,14 @@ def build_driver_prompt(
         "- NEVER confuse steering sign with image-left/image-right! First identify the robot's FRONT "
         "(sloped wedge / colored front tape marker, or direction it moves under positive throttle), "
         "then choose CLOCKWISE (+) or COUNTER-CLOCKWISE (-) to rotate its nose toward your target path.\n"
-        "- Turn rate is FAST: pure spin `throttle=0, steering=+0.85` for `0.35s` rotates ~180 deg (~500 deg/s). "
-        "On carpet, high steering combined with forward throttle stalls the inner wheel and whips wildly! "
-        "Prefer small spot-turns (`throttle=0, steering=±0.35..±0.48, duration_s=0.15..0.22`) to aim first, "
-        "OR gentle arcs (`throttle=0.60..0.75, steering=±0.15..±0.30, duration_s=0.25..0.40`).\n"
+        "- CARPET TORQUE PHYSICS (BENCH-MEASURED ON THIS ROBOT):\n"
+        "  * Weak steering (±0.40 to ±0.55) STALLS on carpet and makes the motors whine without turning!\n"
+        "  * Spot-turns NEED firm torque (`throttle=0.0, steering=±0.85`) with a VERY SHORT pulse: "
+        "`0.11-0.14s` ≈ 45-60°, `0.16-0.18s` ≈ 75-90° (`0.35s` = 180°).\n"
+        "  * Forward steps NEED firm throttle (`throttle=0.75..0.85, steering=0.0`) with a SHORT pulse: "
+        "`0.15-0.22s` ≈ 10-15% of frame width (`0.35s` jumps >33% of frame width — too far!).\n"
+        "  * Prefer crisp TURN-THEN-DRIVE steps (firm short spot-turn to aim, then firm short straight step) "
+        "rather than weak simultaneous arcs that stall or shoot straight off-camera.\n"
         "- Trust MEASURED TELEMETRY below (exact ground-truth position, heading, and last-move deltas) "
         "and act immediately on any ERROR ALERT.\n"
         f"{telemetry_block}"
@@ -253,7 +257,7 @@ def run_fast_ai_driver(
                     print(
                         f"  [Track] pos=({obs.robot_x:.2f},{obs.robot_y:.2f}) hdg={hdg_s} "
                         f"edge={obs.min_edge_margin:.2f} obs_d={dist_s} "
-                        f"gain=({active_guard.throttle_scale:.2f},{active_guard.steering_scale:.2f}) "
+                        f"dur_scale={active_guard.duration_scale:.2f} "
                         f"trim={active_guard.steering_trim:+.2f}",
                         flush=True,
                     )
