@@ -38,30 +38,43 @@ pc-radio daemon --arm-drive --max-move-s 1.5
 
 ---
 
-## 2. Mode C (Fastest & Continuous!): Gemini Live 1 (`pc-radio live-drive`)
+## 2. Verify Yellow-Tape Tracker & Closed-Loop Guardrail (1-Second Check)
 
-Streams continuous live video (`1.5 fps`) over a persistent WebSocket to **`gemini-live-1`** (`v1beta`, `thinking_level="minimal"`) with `NON_BLOCKING` `set_drive` tool calls—so the robot **drives smoothly without stopping to think**, and you can even type live steering tweaks (`tighter circle!`, `reverse!`, `stop`) right in SSH while it drives:
-
+Before driving, verify that the local visual tracker locks onto your robot's **yellow front tape**, heading angle, and the blue obstacle:
 ```bash
 source ~/pc-radio/.venv/bin/activate
-pc-radio live-drive --goal "Drive the robot in a smooth continuous 360-degree circle around the blue hexapod without colliding or leaving the frame."
+pc-radio track-check
 ```
-*(Uses `gemini-live-1` by default; pass `--model gemini-4-live` if you ever want the previous-generation Live model, or `--thinking low` for background reasoning.)*
+Both `ai-drive` and `live-drive` automatically run this closed-loop guardrail (`--marker-color yellow`), providing:
+* **Hard AI speed/turn caps** (`--max-throttle 0.75`, `--max-steering 0.50`, `--max-hold-s 0.50`) to prevent carpet inner-wheel lockup and runaway blasts.
+* **Real-time error detection & self-correction:** `OVERSHOT_TURN` (auto-damps steering gain), `VEER_DRIFT` (learns bounded auto steering trim), `WRONG_TURN_DIRECTION`, `STALLED`, `EDGE_GUARD` (auto-reverses/turns back to center near camera edges), `OBSTACLE_GUARD`, and `TARGET_LOST` (instant safe stop).
 
 ---
 
-## 3. Mode B (Fast Direct API Loop): `pc-radio ai-drive`
+## 3. Mode B (Most Controlled Closed-Loop!): `pc-radio ai-drive`
 
-Bypasses coding-agent overhead and runs a stateless structured-JSON vision loop via **`gemini-helium`** (`thinking_level="minimal"` to override Helium's `high` default for low-latency steering) with **pipelined continuous driving** (keeps moving on the current curved arc while the next API call is in flight, protected by a fail-closed hold watchdog):
+Runs crisp stop-and-verify steps via **`gemini-helium`** (`thinking_level="minimal"`) with live ground-truth `(x, y, heading)` telemetry and error alerts injected into every prompt:
 
 ```bash
 source ~/pc-radio/.venv/bin/activate
 pc-radio ai-drive \
   --model gemini-helium \
   --thinking minimal \
-  --goal "Drive the robot in a smooth 360-degree circle around the blue hexapod without hitting it or leaving the camera frame."
+  --goal "Drive the black robot (bright yellow tape marks its FRONT) in a smooth 360-degree circle around the blue hexapod without hitting it or leaving the camera frame."
 ```
-*(Add `--step-mode` if you want cautious stop-and-check bursts instead of continuous pipelining, or `--thinking low` / `--model gemini-4-neon` if you want deeper visual reasoning.)*
+*(Pass `--continuous` for bounded pipelined motion, or tune `--max-steering 0.45 --max-hold-s 0.40` if it still turns too aggressively.)*
+
+---
+
+## 4. Mode C (Real-Time Streaming): Gemini Live 1 (`pc-radio live-drive`)
+
+Streams continuous live video (`1.5 fps`) over a persistent WebSocket to **`gemini-live-1`** (`v1beta`, `thinking_level="minimal"`) with `NON_BLOCKING` `set_drive` tool calls—guarded in real time by the frame-edge/obstacle/error-correction controller:
+
+```bash
+source ~/pc-radio/.venv/bin/activate
+pc-radio live-drive --goal "Drive the black robot (bright yellow tape marks its FRONT) in a smooth continuous 360-degree circle around the blue hexapod without colliding or leaving the frame."
+```
+*(Type live nudges like `tighter circle`, `reverse`, or `stop` + Enter in SSH while it drives.)*
 
 ---
 

@@ -11,6 +11,9 @@ from typing import Any
 
 from pc_radio.core.config import load_robot_config
 from pc_radio.frontends.ai_driver import (
+    DEFAULT_AI_MAX_HOLD_S,
+    DEFAULT_AI_MAX_STEERING,
+    DEFAULT_AI_MAX_THROTTLE,
     DEFAULT_AI_MODEL,
     DEFAULT_AI_THINKING_LEVEL,
     run_fast_ai_driver,
@@ -22,8 +25,15 @@ from pc_radio.frontends.daemon import (
     RadioDaemonServer,
     send_daemon_command,
 )
-from pc_radio.frontends.live_driver import LIVE_MODEL, run_live_ai_driver
+from pc_radio.frontends.live_driver import (
+    DEFAULT_LIVE_MAX_HOLD_S,
+    DEFAULT_LIVE_MAX_STEERING,
+    DEFAULT_LIVE_MAX_THROTTLE,
+    LIVE_MODEL,
+    run_live_ai_driver,
+)
 from pc_radio.frontends.teleop import run_ssh_teleop
+from pc_radio.frontends.vision_guard import ArenaTracker, MarkerColor, compass_label
 
 
 def _cmd_show_config(config_path: Path | None) -> int:
@@ -204,6 +214,71 @@ def _cmd_daemon(
     return 0
 
 
+def _cmd_track_check(
+    config_path: Path | None,
+    socket_path: Path,
+    image_path: Path | None,
+    marker_color: MarkerColor,
+) -> int:
+    """Inspect a live snap (or JPEG file) with ArenaTracker and print detected robot/obstacle state."""
+    if image_path is not None:
+        jpeg_bytes = image_path.read_bytes()
+        source = str(image_path)
+    else:
+        snap_resp = _snap_prefer_warm_daemon(config_path, DEFAULT_SNAP_PATH, socket_path)
+        if not snap_resp.get("ok"):
+            print(json.dumps(snap_resp))
+            return 1
+        jpeg_bytes = Path(str(snap_resp["path"])).read_bytes()
+        source = f"{snap_resp['path']} ({snap_resp.get('source', 'camera')})"
+
+    tracker = ArenaTracker(marker_color=marker_color)
+    obs = tracker.observe_jpeg(jpeg_bytes)
+    if obs is None:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": "Could not decode JPEG (install pillow or ffmpeg).",
+                    "source": source,
+                }
+            )
+        )
+        return 1
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "source": source,
+                "marker_color": marker_color,
+                "robot_detected": obs.robot_detected,
+                "robot_pos": [obs.robot_x, obs.robot_y] if obs.robot_detected else None,
+                "marker_detected": obs.marker_detected,
+                "marker_pos": [obs.marker_x, obs.marker_y] if obs.marker_detected else None,
+                "marker_pixels": obs.marker_pixels,
+                "chassis_pixels": obs.chassis_pixels,
+                "heading_deg": obs.heading_deg,
+                "heading_compass": compass_label(obs.heading_deg),
+                "min_edge_margin": round(obs.min_edge_margin, 4)
+                if obs.min_edge_margin is not None
+                else None,
+                "obstacle_detected": obs.obstacle_detected,
+                "obstacle_pos": [obs.obstacle_x, obs.obstacle_y]
+                if obs.obstacle_detected
+                else None,
+                "obstacle_radius": obs.obstacle_radius,
+                "obstacle_distance": round(obs.obstacle_distance, 4)
+                if obs.obstacle_distance is not None
+                else None,
+                "median_luma": obs.median_luma,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
 def _cmd_daemon_rpc(
     payload: dict[str, object],
     socket_path: Path,
@@ -320,9 +395,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="Capture a fresh warm JPEG right after the sequence finishes",
     )
 
+    p_track = sub.add_parser(
+        "track-check",
+        help="Verify yellow front tape, robot heading, and blue obstacle detection on a live frame or JPEG",
+    )
+    p_track.add_argument(
+        "image",
+        nargs="?",
+        type=Path,
+        default=None,
+        help="Optional JPEG file to analyze (defaults to snapping a live camera frame)",
+    )
+    p_track.add_argument(
+        "--marker-color",
+        choices=("yellow", "orange", "green", "none"),
+        default="yellow",
+        help="Front tape marker color (default: yellow)",
+    )
+
     p_ai = sub.add_parser(
         "ai-drive",
-        help="Tier 2: Fast direct Gemini Interactions API vision loop (pipelined continuous driving)",
+        help="Tier 2: Fast direct Gemini Interactions API vision loop with closed-loop error guardrails",
     )
     p_ai.add_argument(
         "--goal",
@@ -341,16 +434,49 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Gemini thinking level (default: {DEFAULT_AI_THINKING_LEVEL} for fastest real-time driving)",
     )
     p_ai.add_argument("--max-steps", type=int, default=40)
-    p_ai.add_argument("--max-hold-s", type=float, default=1.2)
+    p_ai.add_argument(
+        "--max-hold-s",
+        type=float,
+        default=DEFAULT_AI_MAX_HOLD_S,
+        help=f"Max single-move burst/hold duration in seconds (default: {DEFAULT_AI_MAX_HOLD_S})",
+    )
+    p_ai.add_argument(
+        "--max-throttle",
+        type=float,
+        default=DEFAULT_AI_MAX_THROTTLE,
+        help=f"AI forward/reverse throttle cap [0.1..1.0] (default: {DEFAULT_AI_MAX_THROTTLE})",
+    )
+    p_ai.add_argument(
+        "--max-steering",
+        type=float,
+        default=DEFAULT_AI_MAX_STEERING,
+        help=f"AI CW/CCW steering cap [0.1..1.0] (default: {DEFAULT_AI_MAX_STEERING})",
+    )
+    p_ai.add_argument(
+        "--marker-color",
+        choices=("yellow", "orange", "green", "none"),
+        default="yellow",
+        help="Front tape marker color tracked by the error-correction guardrail (default: yellow)",
+    )
+    p_ai.add_argument(
+        "--no-guard",
+        action="store_true",
+        help="Disable visual tracker error detection & frame-edge guardrails (keeps speed clamps)",
+    )
+    p_ai.add_argument(
+        "--continuous",
+        action="store_true",
+        help="Pipeline non-blocking bursts (bounded <= max-hold-s) instead of crisp stop-and-verify steps",
+    )
     p_ai.add_argument(
         "--step-mode",
         action="store_true",
-        help="Stop after each burst instead of pipelined continuous driving",
+        help="Explicitly run crisp stop-and-verify steps (default)",
     )
 
     p_live = sub.add_parser(
         "live-drive",
-        help="Tier 3: Real-time streaming Gemini Live 1 (`gemini-live-1`) WebSocket video pilot",
+        help="Tier 3: Real-time streaming Gemini Live 1 (`gemini-live-1`) WebSocket pilot with error guardrails",
     )
     p_live.add_argument(
         "--goal",
@@ -360,7 +486,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_live.add_argument("--model", default=LIVE_MODEL, help=f"Live API model (default: {LIVE_MODEL})")
     p_live.add_argument("--fps", type=float, default=1.5, help="Video stream FPS to Gemini Live (default: 1.5)")
     p_live.add_argument("--max-seconds", type=float, default=90.0, help="Hard session duration cap (default: 90s)")
-    p_live.add_argument("--max-hold-s", type=float, default=1.2, help="Per-command watchdog hold cap (default: 1.2s)")
+    p_live.add_argument(
+        "--max-hold-s",
+        type=float,
+        default=DEFAULT_LIVE_MAX_HOLD_S,
+        help=f"Per-command watchdog hold cap in seconds (default: {DEFAULT_LIVE_MAX_HOLD_S})",
+    )
+    p_live.add_argument(
+        "--max-throttle",
+        type=float,
+        default=DEFAULT_LIVE_MAX_THROTTLE,
+        help=f"AI forward/reverse throttle cap [0.1..1.0] (default: {DEFAULT_LIVE_MAX_THROTTLE})",
+    )
+    p_live.add_argument(
+        "--max-steering",
+        type=float,
+        default=DEFAULT_LIVE_MAX_STEERING,
+        help=f"AI CW/CCW steering cap [0.1..1.0] (default: {DEFAULT_LIVE_MAX_STEERING})",
+    )
+    p_live.add_argument(
+        "--marker-color",
+        choices=("yellow", "orange", "green", "none"),
+        default="yellow",
+        help="Front tape marker color tracked by the error-correction guardrail (default: yellow)",
+    )
+    p_live.add_argument(
+        "--no-guard",
+        action="store_true",
+        help="Disable visual tracker error detection & frame-edge guardrails (keeps speed clamps)",
+    )
     p_live.add_argument(
         "--thinking",
         choices=("minimal", "low", "medium", "high"),
@@ -451,6 +605,13 @@ def main(argv: list[str] | None = None) -> int:
             resp["snapshot"] = _snap_prefer_warm_daemon(args.config, args.snap, args.socket)
         print(json.dumps(resp))
         return code
+    if args.command == "track-check":
+        return _cmd_track_check(
+            config_path=args.config,
+            socket_path=args.socket,
+            image_path=args.image,
+            marker_color=args.marker_color,
+        )
     if args.command == "ai-drive":
         cfg = load_robot_config(args.config)
         run_fast_ai_driver(
@@ -460,8 +621,12 @@ def main(argv: list[str] | None = None) -> int:
             thinking_level=args.thinking,
             socket_path=args.socket,
             max_steps=args.max_steps,
-            continuous=not args.step_mode,
+            continuous=bool(args.continuous and not args.step_mode),
             max_hold_s=args.max_hold_s,
+            max_throttle=args.max_throttle,
+            max_steering=args.max_steering,
+            enable_guard=not args.no_guard,
+            marker_color=args.marker_color,
         )
         return 0
     if args.command == "live-drive":
@@ -474,7 +639,11 @@ def main(argv: list[str] | None = None) -> int:
             video_fps=args.fps,
             max_duration_s=args.max_seconds,
             max_hold_s=args.max_hold_s,
+            max_throttle=args.max_throttle,
+            max_steering=args.max_steering,
             thinking_level=args.thinking,
+            enable_guard=not args.no_guard,
+            marker_color=args.marker_color,
         )
         return 0
     if args.command == "weapon":

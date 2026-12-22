@@ -231,27 +231,37 @@ pc-radio daemon --arm-drive --max-move-s 1.5
 * **Weapon safety:** CH3 weapon stays **hard-locked OFF (`1000 µs`)** unless you explicitly pass `--allow-weapon`.
 * **Instant override:** Flip **`SwD` UP** on your FS-i6 (or press **`Ctrl-C`** in Terminal 1) at any moment.
 
-### C. Launch an AI Pilot (Terminal 2)
+### C. Verify Camera Tracking & Launch an AI Pilot (Terminal 2)
 
-Activate `.venv` in a second SSH terminal (`source ~/pc-radio/.venv/bin/activate`), then run **any** of the modes below:
+Activate `.venv` in a second SSH terminal (`source ~/pc-radio/.venv/bin/activate`).
 
-#### Tier 3 — Real-Time Streaming Video (`gemini-live-1`)
-Streams live `1.5 fps` video over WebSocket to **Gemini Live 1** (`gemini-live-1`, Google's GA Live API model) and updates steering continuously with zero stop-and-go pauses. While running, you can type live text instructions + `Enter` right in SSH (e.g. `tighter circle`, `reverse`, or `stop`):
+*(Recommended)* Place a strip of **bright yellow tape** across the robot's front wedge and run a 1-second check to confirm the local error-correction tracker locks onto your robot's position, heading, and the blue obstacle:
 ```bash
-pc-radio live-drive \
-  --goal "Drive the black robot car in a smooth continuous 360-degree circle around the blue hexapod without colliding or leaving the frame."
+pc-radio track-check
 ```
-*(Useful flags: `--model gemini-live-1`, `--fps 1.5`, `--max-seconds 90`, `--max-hold-s 1.2`, `--thinking minimal|low|medium|high`.)*
 
-#### Tier 2 — Fast Direct Gemini Interactions API (`ai-drive`)
-Sends one fresh `320×240` frame per tick to **`gemini-helium`** (`thinking_level="minimal"` by default for low latency, overriding Helium's `high` default) with strict JSON schema output. By default it pipelines commands so the robot keeps moving smoothly while the next API call is in flight:
+Both `ai-drive` and `live-drive` include a built-in **closed-loop visual guardrail** (`--marker-color yellow`, disable with `--no-guard`) that:
+* Clamps AI throttle (`0.75`), steering (`0.50`), and single-move duration (`0.50 s`) so one command can't whip off-camera.
+* Detects **overspun turns** (`OVERSHOT_TURN` → auto-damps steering gain), **straight-line veer/drift** (`VEER_DRIFT` → learns bounded auto steering trim), **carpet stalls** (`STALLED`), and **wrong turn sign**.
+* Enforces a **frame-edge geofence** (`EDGE_GUARD`) and **obstacle avoidance** (`OBSTACLE_GUARD`) that automatically stops, reverses, or turns back toward the center—and halts immediately if the robot leaves camera view (`TARGET_LOST`).
+
+#### Tier 2 — Fast Closed-Loop Direct API (`ai-drive`, recommended first!)
+Sends one fresh `320×240` frame + exact ground-truth `(x, y, heading)` telemetry per step to **`gemini-helium`** (`thinking_level="minimal"`), stops crisply between moves to measure actual motion deltas, and auto-corrects errors:
 ```bash
 pc-radio ai-drive \
   --model gemini-helium \
   --thinking minimal \
-  --goal "Drive the black robot car in a smooth 360-degree circle around the blue hexapod without hitting it or leaving the frame."
+  --goal "Drive the black robot (bright yellow tape marks its FRONT) in a smooth 360-degree circle around the blue hexapod without hitting it or leaving the frame."
 ```
-*(For cautious step-and-stop testing, add `--step-mode`; for deeper visual reasoning, try `--thinking low` or `--model gemini-4-neon`.)*
+*(Add `--continuous` for bounded pipelined motion; tune caps with `--max-throttle`, `--max-steering`, `--max-hold-s`.)*
+
+#### Tier 3 — Real-Time Streaming Video (`gemini-live-1`)
+Streams live `1.5 fps` video over WebSocket to **Gemini Live 1** (`gemini-live-1`) with the same live guardrail monitoring every frame and tool call. While running, you can type live text instructions + `Enter` right in SSH (e.g. `tighter circle`, `reverse`, or `stop`):
+```bash
+pc-radio live-drive \
+  --goal "Drive the black robot (bright yellow tape marks its FRONT) in a smooth continuous 360-degree circle around the blue hexapod without colliding or leaving the frame."
+```
+*(Useful flags: `--model gemini-live-1`, `--fps 1.5`, `--max-seconds 90`, `--max-hold-s 0.55`, `--max-steering 0.50`, `--thinking minimal|low|medium|high`.)*
 
 #### Tier 1 — Interactive Agentic CLI (`agy`)
 Launch `agy` in `~/pc-radio` and point it at [AGENT_DRIVER.md](AGENT_DRIVER.md). It can call `pc-radio snap`, `pc-radio move --throttle ... --steering ... --seconds ... --snap`, and `pc-radio sequence --moves '[...]' --snap` using the daemon's ~50 ms warm camera.

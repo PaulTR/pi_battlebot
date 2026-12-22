@@ -197,7 +197,7 @@ def test_fast_ai_driver_pipelined_loop_and_clean_stop(monkeypatch: pytest.Monkey
     )
 
     assert len(decisions) == 2
-    assert decisions[0] == DriveDecision(0.85, 0.45, 0.7, "orbiting", "curving right around hexapod", False)
+    assert decisions[0] == DriveDecision(0.85, 0.45, 0.5, "orbiting", "curving right around hexapod", False)
     assert decisions[1].done is True
     assert api_calls[0]["store"] is False
     assert api_calls[0]["model"] == "gemini-helium"
@@ -209,10 +209,11 @@ def test_fast_ai_driver_pipelined_loop_and_clean_stop(monkeypatch: pytest.Monkey
     assert resolve_ai_thinking_level("gemini-4-neon", "minimal") == "low"
     assert resolve_ai_thinking_level("gemini-4-carbon", "minimal") == "low"
 
-    # Sent continuous set_drive on step 1 and zeroed drive cleanly on completion/finally
+    # Sent bounded continuous set_drive on step 1 (clamped to safe AI defaults) and zeroed on exit
     set_drives = [c for c in sent_commands if c["cmd"] == "set_drive"]
-    assert set_drives[0]["throttle"] == pytest.approx(0.85)
-    assert set_drives[0]["steering"] == pytest.approx(0.45)
+    assert set_drives[0]["throttle"] == pytest.approx(0.75)
+    assert set_drives[0]["steering"] == pytest.approx(0.35)
+    assert set_drives[0]["hold_s"] <= 0.50
     assert set_drives[-1]["throttle"] == 0.0
     assert set_drives[-1]["steering"] == 0.0
 
@@ -326,7 +327,7 @@ def test_live_driver_tool_declarations_and_mock_session(monkeypatch: pytest.Monk
     assert stats["completed"] is True
     assert stats["tool_calls"] == 2
     assert any("video" in item for item in sent_realtime)
-    assert any(c.get("cmd") == "set_drive" and c.get("throttle") == 0.8 for c in robot_cmds)
+    assert any(c.get("cmd") == "set_drive" and c.get("throttle") == pytest.approx(0.75) for c in robot_cmds)
     assert robot_cmds[-1] == {"cmd": "set_drive", "throttle": 0.0, "steering": 0.0, "hold_s": 0.1}
     assert len(sent_tool_resps) == 2
     assert sent_tool_resps[0].response["scheduling"] == "SILENT"

@@ -14,11 +14,15 @@ from pc_radio.core.env import require_gemini_api_key
 from pc_radio.core.types import RobotConfig
 from pc_radio.frontends.camera import PersistentCamera
 from pc_radio.frontends.daemon import DEFAULT_SOCKET_PATH, send_daemon_command
+from pc_radio.frontends.vision_guard import ArenaTracker, DriveGuardrail, MarkerColor
 
 # Gemini Live 1 (GA Dec 2026): recommended production Live API model on v1beta
 # BidiGenerateContent WebSockets (drop-in upgrade over `gemini-4-live`, supporting
 # `thinking_level="minimal"`, proactive video, and NON_BLOCKING tool calls).
 LIVE_MODEL = "gemini-live-1"
+DEFAULT_LIVE_MAX_THROTTLE = 0.75
+DEFAULT_LIVE_MAX_STEERING = 0.50
+DEFAULT_LIVE_MAX_HOLD_S = 0.55
 
 
 def build_live_tool_declarations(types_mod: Any) -> list[Any]:
@@ -49,7 +53,7 @@ def build_live_tool_declarations(types_mod: Any) -> list[Any]:
                 },
                 "hold_seconds": {
                     "type": "NUMBER",
-                    "description": "Watchdog auto-stop timeout in seconds (0.3 to 1.5, default 1.0).",
+                    "description": "Watchdog auto-stop timeout in seconds (0.15 to 0.55, default 0.35).",
                 },
                 "note": {
                     "type": "STRING",
@@ -104,12 +108,14 @@ def build_live_system_instruction(goal: str) -> str:
         "(sloped wedge / colored front tape marker, or direction of positive-throttle motion), then "
         "choose CLOCKWISE (+) or COUNTER-CLOCKWISE (-) to rotate its nose toward the desired path.\n"
         "- Turn rate is FAST: `throttle=0, steering=+0.85` for `0.35s` spins ~180 degrees (~500 deg/s). "
-        "To drive smooth curves without wildly over-spinning, pair `throttle` (0.65-0.90) with GENTLE "
-        "`steering` (±0.20 to ±0.45), and keep spot-turns brief (`hold_seconds=0.25-0.35`, `steering=±0.40..±0.60`).\n"
+        "On carpet, high steering combined with forward throttle stalls the inner wheel and whips wildly! "
+        "Prefer brief spot-turns (`throttle=0, steering=±0.35..±0.48, hold_seconds=0.20`) to aim, "
+        "or gentle arcs (`throttle=0.60..0.75, steering=±0.15..±0.30, hold_seconds=0.35..0.50`).\n"
+        "- A local safety guardrail monitors the camera and may clamp/override commands near frame edges "
+        "or obstacles; follow any [GUARDRAIL] or [TELEMETRY] messages immediately.\n"
         "DRIVING RULES:\n"
         "1. Immediately start steering by calling `set_drive(throttle, steering, hold_seconds)`.\n"
-        "2. Watch the live video stream continuously and refresh `set_drive` every ~0.5-0.9 seconds to "
-        "keep the robot moving in smooth continuous arcs without stopping between moves.\n"
+        "2. Watch the live video stream continuously and refresh `set_drive` every ~0.4-0.7 seconds.\n"
         "3. Keep clear of furniture, walls, obstacles, and camera frame edges. Call `stop_robot` if unsure.\n"
         "4. Keep spoken commentary ultra-brief (2-5 words) so tool calls stay snappy.\n"
         "5. Call `task_complete` as soon as the mission goal is finished."
@@ -135,11 +141,17 @@ async def _run_live_session_async(
     socket_path: Path = DEFAULT_SOCKET_PATH,
     video_fps: float = 1.5,
     max_duration_s: float = 90.0,
-    max_hold_s: float = 1.2,
+    max_hold_s: float = DEFAULT_LIVE_MAX_HOLD_S,
+    max_throttle: float = DEFAULT_LIVE_MAX_THROTTLE,
+    max_steering: float = DEFAULT_LIVE_MAX_STEERING,
     thinking_level: str = "minimal",
+    enable_guard: bool = True,
+    marker_color: MarkerColor = "yellow",
     client_factory: Callable[[str], Any] | None = None,
     frame_provider: Callable[[], bytes] | None = None,
     command_sender: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    tracker: ArenaTracker | None = None,
+    guardrail: DriveGuardrail | None = None,
 ) -> dict[str, Any]:
     api_key = require_gemini_api_key()
     try:
@@ -189,17 +201,33 @@ async def _run_live_session_async(
         ),
     )
 
+    active_tracker = tracker if tracker is not None else (ArenaTracker(marker_color) if enable_guard else None)
+    active_guard = (
+        guardrail
+        if guardrail is not None
+        else DriveGuardrail(
+            max_throttle=max_throttle,
+            max_steering=max_steering,
+            max_hold_s=max_hold_s,
+        )
+    )
+
     done_event = asyncio.Event()
     stats: dict[str, Any] = {
         "frames_sent": 0,
         "tool_calls": 0,
+        "guard_overrides": 0,
         "completed": False,
         "summary": "",
     }
     last_tool_time = [time.monotonic()]
     frame_interval = 1.0 / max(0.5, min(5.0, video_fps))
 
-    print(f"=== pc-radio Gemini Live Pilot ({model} @ {video_fps:.1f} fps, thinking={thinking_level}) ===")
+    print(
+        f"=== pc-radio Gemini Live Pilot ({model} @ {video_fps:.1f} fps, thinking={thinking_level}, "
+        f"guard={'ON' if enable_guard else 'OFF'}, "
+        f"caps=thr:{max_throttle:.2f}/str:{max_steering:.2f}/hold:{max_hold_s:.2f}s) ==="
+    )
     print(f"Goal: {goal}")
     print("Type live instructions + Enter anytime (e.g. 'tighter circle', 'stop'), or Ctrl-C to abort.\n")
 
@@ -225,10 +253,28 @@ async def _run_live_session_async(
                                 last_tool_time[0] = time.monotonic()
 
                                 if fc.name == "set_drive":
-                                    thr = max(-1.0, min(1.0, float(args.get("throttle", 0.0))))
-                                    ste = max(-1.0, min(1.0, float(args.get("steering", 0.0))))
-                                    hold = max(0.25, min(max_hold_s, float(args.get("hold_seconds", 1.0))))
+                                    raw_thr = max(-1.0, min(1.0, float(args.get("throttle", 0.0))))
+                                    raw_ste = max(-1.0, min(1.0, float(args.get("steering", 0.0))))
+                                    raw_hold = max(0.15, min(max_hold_s, float(args.get("hold_seconds", 0.35))))
                                     note = str(args.get("note", ""))
+
+                                    if enable_guard:
+                                        guarded = active_guard.filter_command(raw_thr, raw_ste, raw_hold)
+                                        thr, ste, hold = guarded.throttle, guarded.steering, guarded.duration_s
+                                        active_guard.record_executed(guarded)
+                                        if guarded.overridden:
+                                            stats["guard_overrides"] += 1
+                                            print(
+                                                f"[GUARDRAIL OVERRIDE #{stats['guard_overrides']}] {guarded.reason} "
+                                                f"-> thr={thr:+.2f} str={ste:+.2f} hold={hold:.2f}s",
+                                                flush=True,
+                                            )
+                                    else:
+                                        guarded = None
+                                        thr = max(-max_throttle, min(max_throttle, raw_thr))
+                                        ste = max(-max_steering, min(max_steering, raw_ste))
+                                        hold = raw_hold
+
                                     res = await asyncio.to_thread(
                                         send_cmd,
                                         {
@@ -244,9 +290,18 @@ async def _run_live_session_async(
                                         flush=True,
                                     )
                                     resp_body: dict[str, Any] = {
-                                        "result": "ok" if res.get("ok") else f"error: {res.get('error')}"
+                                        "result": (
+                                            "overridden_by_guardrail"
+                                            if (guarded is not None and guarded.overridden)
+                                            else ("ok" if res.get("ok") else f"error: {res.get('error')}")
+                                        ),
+                                        "executed_throttle": thr,
+                                        "executed_steering": ste,
+                                        "executed_hold_s": hold,
                                     }
-                                    if thinking_level == "minimal":
+                                    if guarded is not None and guarded.overridden:
+                                        resp_body["guardrail_reason"] = guarded.reason
+                                    if thinking_level == "minimal" and not (guarded is not None and guarded.overridden):
                                         resp_body["scheduling"] = "SILENT"
                                     responses.append(
                                         types.FunctionResponse(
@@ -297,16 +352,85 @@ async def _run_live_session_async(
                             if responses:
                                 await session.send_tool_response(function_responses=responses)
 
+            async def _check_frame_guard(jpeg_bytes: bytes, *, send_telemetry: bool = False) -> bool:
+                """Run local visual tracker on live frame; trigger immediate edge/lost-target recovery."""
+                if not enable_guard or active_tracker is None:
+                    return True
+                obs = await asyncio.to_thread(active_tracker.observe_jpeg, jpeg_bytes)
+                report = active_guard.observe(obs)
+
+                if "TARGET_LOST" in report.errors:
+                    await asyncio.to_thread(
+                        send_cmd,
+                        {"cmd": "set_drive", "throttle": 0.0, "steering": 0.0, "hold_s": 0.1},
+                    )
+                    print(f"[GUARDRAIL] TARGET_LOST: {report.advisory}", flush=True)
+                    await session.send_realtime_input(
+                        text="[GUARDRAIL] Robot left camera view — stopped immediately. Wait until visible."
+                    )
+                    return False
+
+                # Proactive geofence / obstacle recovery if robot is currently moving into danger
+                if (
+                    obs is not None
+                    and obs.robot_detected
+                    and active_guard.last_cmd is not None
+                    and (abs(active_guard.last_cmd.throttle) > 0.05 or abs(active_guard.last_cmd.steering) > 0.05)
+                ):
+                    probe = active_guard.filter_command(
+                        active_guard.last_cmd.throttle,
+                        active_guard.last_cmd.steering,
+                        0.22,
+                        obs=obs,
+                    )
+                    if probe.overridden:
+                        stats["guard_overrides"] += 1
+                        active_guard.record_executed(probe)
+                        await asyncio.to_thread(
+                            send_cmd,
+                            {
+                                "cmd": "set_drive",
+                                "throttle": probe.throttle,
+                                "steering": probe.steering,
+                                "hold_s": probe.duration_s,
+                            },
+                        )
+                        print(f"[GUARDRAIL ACTIVE] {probe.reason}", flush=True)
+                        await session.send_realtime_input(
+                            text=f"[GUARDRAIL] {probe.reason}\n{active_guard.format_telemetry_for_prompt()}"
+                        )
+                        return True
+
+                if report.errors:
+                    print(f"[ERROR DETECTED] {', '.join(report.errors)}: {report.advisory}", flush=True)
+                    await session.send_realtime_input(
+                        text=f"[TELEMETRY ALERT] {report.advisory}\n{active_guard.format_telemetry_for_prompt()}"
+                    )
+                elif send_telemetry and obs is not None and obs.robot_detected:
+                    await session.send_realtime_input(text=active_guard.format_telemetry_for_prompt())
+                return True
+
             async def video_loop() -> None:
                 t_start = time.monotonic()
-                # Send initial frame + kick off the driving session cleanly
+                # Send initial frame immediately so Gemini starts seeing video with zero added delay
                 first_jpeg = await asyncio.to_thread(frame_provider)
                 await session.send_realtime_input(
                     video=types.Blob(data=first_jpeg, mime_type="image/jpeg")
                 )
                 stats["frames_sent"] += 1
+                if enable_guard and active_tracker is not None:
+                    first_obs = await asyncio.to_thread(active_tracker.observe_jpeg, first_jpeg)
+                    active_guard.observe(first_obs)
+                telem_intro = (
+                    f"\n{active_guard.format_telemetry_for_prompt()}"
+                    if (enable_guard and active_guard.last_obs is not None)
+                    else ""
+                )
                 await session.send_realtime_input(
-                    text=f"Begin driving now! Goal: {goal}. Call set_drive immediately based on the live video."
+                    text=(
+                        f"Begin driving now! Goal: {goal}. Call set_drive with gentle steering "
+                        f"and short hold_seconds (0.20-0.45s).{telem_intro}"
+                    )
                 )
 
                 while not done_event.is_set():
@@ -322,11 +446,20 @@ async def _run_live_session_async(
                         video=types.Blob(data=jpeg, mime_type="image/jpeg")
                     )
                     stats["frames_sent"] += 1
+                    await _check_frame_guard(jpeg, send_telemetry=(stats["frames_sent"] % 5 == 0))
                     # Gentle nudge if no tool call for >3.5s so live steering stays responsive
                     if (time.monotonic() - last_tool_time[0]) > 3.5:
                         last_tool_time[0] = time.monotonic()
+                        telem_nudge = (
+                            f"\n{active_guard.format_telemetry_for_prompt()}"
+                            if (enable_guard and active_guard.last_obs is not None)
+                            else ""
+                        )
                         await session.send_realtime_input(
-                            text="Update set_drive based on the latest frame (or call task_complete if done)."
+                            text=(
+                                "Update set_drive based on the latest frame and telemetry "
+                                f"(or call task_complete if done).{telem_nudge}"
+                            )
                         )
 
             async def stdin_loop() -> None:
@@ -380,11 +513,17 @@ def run_live_ai_driver(
     socket_path: Path = DEFAULT_SOCKET_PATH,
     video_fps: float = 1.5,
     max_duration_s: float = 90.0,
-    max_hold_s: float = 1.2,
+    max_hold_s: float = DEFAULT_LIVE_MAX_HOLD_S,
+    max_throttle: float = DEFAULT_LIVE_MAX_THROTTLE,
+    max_steering: float = DEFAULT_LIVE_MAX_STEERING,
     thinking_level: str = "minimal",
+    enable_guard: bool = True,
+    marker_color: MarkerColor = "yellow",
     client_factory: Callable[[str], Any] | None = None,
     frame_provider: Callable[[], bytes] | None = None,
     command_sender: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    tracker: ArenaTracker | None = None,
+    guardrail: DriveGuardrail | None = None,
 ) -> dict[str, Any]:
     """Synchronous entry point for `pc-radio live-drive`."""
     try:
@@ -397,10 +536,16 @@ def run_live_ai_driver(
                 video_fps=video_fps,
                 max_duration_s=max_duration_s,
                 max_hold_s=max_hold_s,
+                max_throttle=max_throttle,
+                max_steering=max_steering,
                 thinking_level=thinking_level,
+                enable_guard=enable_guard,
+                marker_color=marker_color,
                 client_factory=client_factory,
                 frame_provider=frame_provider,
                 command_sender=command_sender,
+                tracker=tracker,
+                guardrail=guardrail,
             )
         )
     except KeyboardInterrupt:

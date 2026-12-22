@@ -14,9 +14,18 @@ from pc_radio.core.env import require_gemini_api_key
 from pc_radio.core.types import RobotConfig
 from pc_radio.frontends.camera import PersistentCamera
 from pc_radio.frontends.daemon import DEFAULT_SOCKET_PATH, send_daemon_command
+from pc_radio.frontends.vision_guard import (
+    ArenaTracker,
+    DriveGuardrail,
+    MarkerColor,
+    compass_label,
+)
 
 DEFAULT_AI_MODEL = "gemini-helium"
 DEFAULT_AI_THINKING_LEVEL = "minimal"
+DEFAULT_AI_MAX_THROTTLE = 0.75
+DEFAULT_AI_MAX_STEERING = 0.50
+DEFAULT_AI_MAX_HOLD_S = 0.50
 
 
 def resolve_ai_thinking_level(model: str, thinking_level: str) -> str:
@@ -51,7 +60,7 @@ DRIVE_DECISION_SCHEMA: dict[str, Any] = {
         },
         "duration_s": {
             "type": "number",
-            "description": "Duration / hold window in seconds (0.15 to 1.2).",
+            "description": "Duration / hold window in seconds (0.15 to 0.50; keep turns brief 0.15-0.25s).",
         },
         "phase": {
             "type": "string",
@@ -94,15 +103,22 @@ class DriveDecision:
         )
 
 
-def build_driver_prompt(goal: str, history: list[str], continuous: bool) -> str:
+def build_driver_prompt(
+    goal: str,
+    history: list[str],
+    continuous: bool,
+    telemetry: str = "",
+) -> str:
     mode_note = (
         "CONTINUOUS PIPELINED MODE: the robot keeps executing your command for `duration_s` "
-        "(use 0.5-1.0s) while your next frame is processed, so favor smooth curved arcs "
-        "(e.g., throttle=0.75, steering=±0.25..±0.40) instead of stop-and-go taps."
+        "(bounded <= 0.50s) while your next frame is processed, so favor gentle curved arcs "
+        "(e.g., throttle=0.65, steering=±0.18..±0.30)."
         if continuous
-        else "STEP MODE: the robot executes your command for `duration_s` (0.15-0.55s) and stops."
+        else "CLOSED-LOOP STEP MODE: the robot executes your command for `duration_s` (0.15-0.45s), "
+        "stops cleanly so the next frame has zero motion blur, and reports measured motion error."
     )
     hist_block = "\n".join(f"  - {item}" for item in history[-4:]) if history else "  (first frame)"
+    telemetry_block = f"{telemetry}\n" if telemetry else ""
     return (
         "You are a fast real-time vision pilot controlling a small differential-drive combat robot "
         "seen from a stationary, NON-MIRRORED overhead/angled camera.\n"
@@ -118,14 +134,18 @@ def build_driver_prompt(goal: str, history: list[str], continuous: bool) -> str:
         "(sloped wedge / colored front tape marker, or direction it moves under positive throttle), "
         "then choose CLOCKWISE (+) or COUNTER-CLOCKWISE (-) to rotate its nose toward your target path.\n"
         "- Turn rate is FAST: pure spin `throttle=0, steering=+0.85` for `0.35s` rotates ~180 deg (~500 deg/s). "
-        "For smooth curved arcs use gentle steering (±0.20 to ±0.45) with forward throttle (0.65 to 0.90); "
-        "for small spot-turns use short pulses (0.12-0.20s) or moderate steering (±0.40 to ±0.60) so you do not overshoot.\n"
+        "On carpet, high steering combined with forward throttle stalls the inner wheel and whips wildly! "
+        "Prefer small spot-turns (`throttle=0, steering=±0.35..±0.48, duration_s=0.15..0.22`) to aim first, "
+        "OR gentle arcs (`throttle=0.60..0.75, steering=±0.15..±0.30, duration_s=0.25..0.40`).\n"
+        "- Trust MEASURED TELEMETRY below (exact ground-truth position, heading, and last-move deltas) "
+        "and act immediately on any ERROR ALERT.\n"
+        f"{telemetry_block}"
         "RULES:\n"
         "- Output strict JSON only.\n"
         "- Keep clear of furniture legs, walls, obstacles, and the edges of the camera frame.\n"
         "- Never stop early unless the goal is achieved (`done=true`) or the robot is about to leave frame.\n"
         f"RECENT ACTIONS:\n{hist_block}\n"
-        "Inspect the attached live frame, identify the robot's front heading, and choose the next smooth drive command."
+        "Inspect the attached live frame and measured telemetry, then choose the next controlled drive command."
     )
 
 
@@ -148,13 +168,19 @@ def run_fast_ai_driver(
     thinking_level: str = DEFAULT_AI_THINKING_LEVEL,
     socket_path: Path = DEFAULT_SOCKET_PATH,
     max_steps: int = 40,
-    continuous: bool = True,
-    max_hold_s: float = 1.2,
+    continuous: bool = False,
+    max_hold_s: float = DEFAULT_AI_MAX_HOLD_S,
+    max_throttle: float = DEFAULT_AI_MAX_THROTTLE,
+    max_steering: float = DEFAULT_AI_MAX_STEERING,
+    enable_guard: bool = True,
+    marker_color: MarkerColor = "yellow",
     client_factory: Callable[[str], Any] | None = None,
     frame_provider: Callable[[], bytes] | None = None,
     command_sender: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    tracker: ArenaTracker | None = None,
+    guardrail: DriveGuardrail | None = None,
 ) -> list[DriveDecision]:
-    """Run a fast stateless Interactions API vision loop driving via `pc-radio daemon`."""
+    """Run a fast stateless Interactions API vision loop with closed-loop error detection."""
     api_key = require_gemini_api_key()
 
     if client_factory is not None:
@@ -188,12 +214,24 @@ def run_fast_ai_driver(
             local_cam.start()
             frame_provider = lambda: local_cam.get_latest_jpeg(wait_fresh=True)
 
+    active_tracker = tracker if tracker is not None else (ArenaTracker(marker_color) if enable_guard else None)
+    active_guard = (
+        guardrail
+        if guardrail is not None
+        else DriveGuardrail(
+            max_throttle=max_throttle,
+            max_steering=max_steering,
+            max_hold_s=max_hold_s,
+        )
+    )
+
     effective_thinking = resolve_ai_thinking_level(model, thinking_level)
     decisions: list[DriveDecision] = []
     history: deque[str] = deque(maxlen=6)
     print(
         f"=== pc-radio Fast AI Driver ({model}, thinking={effective_thinking}, "
-        f"continuous={continuous}) ==="
+        f"continuous={continuous}, guard={'ON' if enable_guard else 'OFF'}, "
+        f"caps=thr:{max_throttle:.2f}/str:{max_steering:.2f}/dur:{max_hold_s:.2f}s) ==="
     )
     print(f"Goal: {goal}")
     print("Press Ctrl-C (or flip FS-i6 SwD UP) anytime to stop immediately.\n")
@@ -202,7 +240,36 @@ def run_fast_ai_driver(
         for step_idx in range(1, max_steps + 1):
             t0 = time.monotonic()
             jpeg = frame_provider()
-            prompt = build_driver_prompt(goal, list(history), continuous=continuous)
+
+            telemetry = ""
+            if enable_guard and active_tracker is not None:
+                obs = active_tracker.observe_jpeg(jpeg)
+                report = active_guard.observe(obs)
+                telemetry = active_guard.format_telemetry_for_prompt()
+                if obs is not None and obs.robot_detected:
+                    hdg = active_guard.effective_heading(obs)
+                    hdg_s = f"{hdg:+.0f}°({compass_label(hdg)})" if hdg is not None else "?"
+                    dist_s = f"{obs.obstacle_distance:.2f}" if obs.obstacle_distance is not None else "?"
+                    print(
+                        f"  [Track] pos=({obs.robot_x:.2f},{obs.robot_y:.2f}) hdg={hdg_s} "
+                        f"edge={obs.min_edge_margin:.2f} obs_d={dist_s} "
+                        f"gain=({active_guard.throttle_scale:.2f},{active_guard.steering_scale:.2f}) "
+                        f"trim={active_guard.steering_trim:+.2f}",
+                        flush=True,
+                    )
+                if report.errors:
+                    print(f"  [ERROR DETECTED] {', '.join(report.errors)}: {report.advisory}", flush=True)
+                if "TARGET_LOST" in report.errors:
+                    send_cmd({"cmd": "set_drive", "throttle": 0.0, "steering": 0.0, "hold_s": 0.1})
+                    print("\n[GUARDRAIL] Robot lost from camera view — stopped safely.")
+                    break
+
+            prompt = build_driver_prompt(
+                goal,
+                list(history),
+                continuous=continuous,
+                telemetry=telemetry,
+            )
 
             interaction = client.interactions.create(
                 model=model,
@@ -235,34 +302,62 @@ def run_fast_ai_driver(
                 flush=True,
             )
 
-            history.append(
-                f"step {step_idx}: thr={decision.throttle:+.2f}, str={decision.steering:+.2f}, "
-                f"dur={decision.duration_s:.2f}s -> {decision.phase} ({decision.note})"
-            )
-
             if decision.done:
                 send_cmd({"cmd": "set_drive", "throttle": 0.0, "steering": 0.0, "hold_s": 0.1})
                 print("\nMission marked DONE by AI — drive zeroed safely.")
                 break
 
+            if enable_guard:
+                guarded = active_guard.filter_command(
+                    decision.throttle,
+                    decision.steering,
+                    decision.duration_s,
+                )
+                if guarded.overridden:
+                    print(
+                        f"  [GUARDRAIL OVERRIDE] {guarded.reason} -> "
+                        f"thr={guarded.throttle:+.2f} str={guarded.steering:+.2f} dur={guarded.duration_s:.2f}s",
+                        flush=True,
+                    )
+                elif (
+                    abs(guarded.throttle - decision.throttle) > 0.03
+                    or abs(guarded.steering - decision.steering) > 0.03
+                ):
+                    print(
+                        f"  [GUARDRAIL CLAMP/TRIM] thr={guarded.throttle:+.2f} "
+                        f"str={guarded.steering:+.2f} dur={guarded.duration_s:.2f}s "
+                        f"{list(guarded.flags) if guarded.flags else ''}",
+                        flush=True,
+                    )
+                exec_thr, exec_ste, exec_dur = guarded.throttle, guarded.steering, guarded.duration_s
+                active_guard.record_executed(guarded)
+            else:
+                exec_thr = max(-max_throttle, min(max_throttle, decision.throttle))
+                exec_ste = max(-max_steering, min(max_steering, decision.steering))
+                exec_dur = max(0.12, min(max_hold_s, decision.duration_s))
+
+            history.append(
+                f"step {step_idx}: sent thr={exec_thr:+.2f}, str={exec_ste:+.2f}, "
+                f"dur={exec_dur:.2f}s -> {decision.phase} ({decision.note})"
+            )
+
             if continuous:
-                # Non-blocking pipelined drive: keep moving smoothly while next frame & API call run!
-                hold_s = max(decision.duration_s, min(max_hold_s, (latency_ms / 1000.0) + 0.45))
+                # Bounded non-blocking drive: NEVER stretch hold_s beyond max_hold_s!
                 res = send_cmd(
                     {
                         "cmd": "set_drive",
-                        "throttle": decision.throttle,
-                        "steering": decision.steering,
-                        "hold_s": hold_s,
+                        "throttle": exec_thr,
+                        "steering": exec_ste,
+                        "hold_s": exec_dur,
                     }
                 )
             else:
                 res = send_cmd(
                     {
                         "cmd": "move",
-                        "throttle": decision.throttle,
-                        "steering": decision.steering,
-                        "seconds": decision.duration_s,
+                        "throttle": exec_thr,
+                        "steering": exec_ste,
+                        "seconds": exec_dur,
                     }
                 )
 
