@@ -180,6 +180,36 @@ def test_obstacle_guard_blocks_head_on_collision() -> None:
     assert cmd.throttle <= 0.0
 
 
+def test_forward_bump_stall_triggers_automatic_reverse_backoff() -> None:
+    guard = DriveGuardrail()
+    # Robot near hexapod leg (dist=0.25, obs_radius=0.15 -> within obs_radius+0.18!)
+    obs_near = ArenaObservation(
+        robot_detected=True,
+        robot_x=0.75,
+        robot_y=0.45,
+        marker_detected=True,
+        heading_deg=-120.0,
+        obstacle_detected=True,
+        obstacle_x=0.52,
+        obstacle_y=0.35,
+        obstacle_radius=0.15,
+    )
+    guard.observe(obs_near)
+    fwd = guard.filter_command(throttle=0.85, steering=0.0, duration_s=0.18)
+    guard.record_executed(fwd)
+
+    # Robot didn't move (wedged against hexapod leg!) -> must flag OBSTACLE_BUMP, not "push harder"!
+    rep = guard.observe(obs_near)
+    assert "OBSTACLE_BUMP" in rep.errors
+    assert "BACK UP" in rep.advisory
+
+    # If AI STILL tries to push forward, BUMP_GUARD overrides to reverse (-0.85) automatically!
+    backoff = guard.filter_command(throttle=0.85, steering=0.0, duration_s=0.18)
+    assert backoff.overridden is True
+    assert "BUMP_GUARD" in backoff.flags
+    assert backoff.throttle < 0.0
+
+
 def test_overshoot_damping_veer_auto_trim_wrong_way_and_stall() -> None:
     guard = DriveGuardrail()
 
@@ -474,7 +504,8 @@ def test_startup_calibration_measures_turns_straight_drift_and_tunes_guardrail()
     guard = DriveGuardrail()
     guard.apply_calibration(cal)
     assert guard.calibration is cal
-    assert guard.steering_trim < 0.0  # Pre-seeded CCW trim to counteract +18° CW straight drift!
+    # Equivalent forward drift = straight_drift_deg * straight_dir_sign; trim opposes forward drift!
+    assert (guard.steering_trim * (cal.straight_drift_deg * cal.straight_dir_sign)) < 0.0
     assert 0.15 <= guard.max_turn_s <= 0.30
     assert 0.20 <= guard.max_hold_s <= 0.36
 

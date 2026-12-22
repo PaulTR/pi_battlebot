@@ -424,6 +424,7 @@ class StartupCalibration:
     drive_step_12_s: float | None = None
     drive_step_18_s: float | None = None
     straight_drift_deg: float | None = None
+    straight_dir_sign: float = 1.0  # +1.0 if Pulse 3 drove forward, -1.0 if reverse
     steering_sign_inverted: bool = False
     cal_throttle: float = 0.85
     cal_steering: float = 0.85
@@ -648,6 +649,7 @@ def run_startup_calibration(
     drive_step_12_s: float | None = None
     drive_step_18_s: float | None = None
     straight_drift_deg: float | None = None
+    straight_dir_sign: float = 1.0
 
     if obs is not None and obs.robot_detected:
         safe_thr = _pick_safe_calibration_throttle(obs, cal_throttle)
@@ -682,6 +684,7 @@ def run_startup_calibration(
                         )
                         if prev_hdg is not None and obs.heading_deg is not None:
                             straight_drift_deg = round(wrap_angle_deg(obs.heading_deg - prev_hdg), 1)
+                            straight_dir_sign = 1.0 if safe_thr > 0 else -1.0
                         if verbose:
                             drift_s = f" drift={straight_drift_deg:+.0f}°" if straight_drift_deg is not None else ""
                             print(
@@ -723,6 +726,7 @@ def run_startup_calibration(
         drive_step_12_s=drive_step_12_s,
         drive_step_18_s=drive_step_18_s,
         straight_drift_deg=straight_drift_deg,
+        straight_dir_sign=straight_dir_sign,
         steering_sign_inverted=steering_inverted,
         cal_throttle=cal_throttle,
         cal_steering=cal_steering,
@@ -783,7 +787,7 @@ class DriveGuardrail:
     max_turn_s: float = 0.18
     edge_margin: float = 0.14
     hard_edge_margin: float = 0.08
-    obstacle_clearance: float = 0.07
+    obstacle_clearance: float = 0.10
     max_lost_frames: int = 4  # Allow up to 3 backtrack attempts before aborting as TARGET_LOST
 
     # Adaptive runtime state (scales pulse DURATION on overshoot instead of starving carpet torque!)
@@ -792,6 +796,7 @@ class DriveGuardrail:
     throttle_scale: float = 1.0
     steering_trim: float = 0.0
     lost_frames: int = 0
+    consecutive_forward_stalls: int = 0
     ever_locked: bool = False
     prev_obs: ArenaObservation | None = None
     last_obs: ArenaObservation | None = None
@@ -820,7 +825,9 @@ class DriveGuardrail:
         if cal.drive_step_18_s is not None:
             self.max_hold_s = round(max(0.20, min(0.36, cal.drive_step_18_s)), 3)
         if cal.straight_drift_deg is not None and abs(cal.straight_drift_deg) >= 15.0:
-            trim_init = -0.06 if cal.straight_drift_deg > 0 else 0.06
+            # Reverse yaw drift has opposite sign to forward yaw drift on a differential drive
+            equiv_fwd_drift = cal.straight_drift_deg * cal.straight_dir_sign
+            trim_init = -0.05 if equiv_fwd_drift > 0 else 0.05
             self.steering_trim = max(-0.18, min(0.18, round(self.steering_trim + trim_init, 3)))
 
     def effective_heading(self, obs: ArenaObservation | None) -> float | None:
@@ -921,29 +928,56 @@ class DriveGuardrail:
                         f"adjusted auto steering_trim={self.steering_trim:+.2f}."
                     )
 
-                # 4) Carpet friction stall detector -> nudge duration up & advise firm torque!
-                #    Skip false STALLED on spot-turns if heading wasn't measurable on both frames.
+                # 4) Carpet stall vs obstacle-bump detector!
+                #    Never tell Gemini to "push harder" when a FIRM forward pulse is blocked against
+                #    the hexapod or stalls consecutively — back up and route around instead!
                 is_spot_turn_cmd = abs(cmd.throttle) < 0.20 and abs(cmd.steering) >= 0.35
                 can_judge_stall = (d_heading is not None) if is_spot_turn_cmd else True
-                if (
+                stalled_now = (
                     can_judge_stall
                     and cmd.duration_s >= 0.12
                     and (abs(cmd.throttle) >= 0.35 or abs(cmd.steering) >= 0.35)
-                    and dist < 0.015
+                    and dist < 0.018
                     and (d_heading is None or abs(d_heading) < 7.0)
-                ):
+                )
+                if stalled_now:
                     self.stall_count += 1
-                    self.duration_scale = min(1.15, round(self.duration_scale + 0.10, 3))
-                    errors.append("STALLED")
-                    if abs(cmd.throttle) < 0.2 and abs(cmd.steering) < 0.75:
+                    is_forward_push = cmd.throttle >= 0.55 and abs(cmd.steering) <= 0.35
+                    near_obstacle = (
+                        obs.obstacle_distance is not None
+                        and obs.obstacle_distance < (obs.obstacle_radius + 0.18)
+                    )
+                    if is_forward_push:
+                        self.consecutive_forward_stalls += 1
+                    else:
+                        self.consecutive_forward_stalls = 0
+
+                    if is_forward_push and (
+                        self.consecutive_forward_stalls >= 2
+                        or (near_obstacle and cmd.throttle >= 0.70 and cmd.duration_s >= 0.14)
+                    ):
+                        errors.append("OBSTACLE_BUMP")
                         advisories.append(
-                            f"Spot-turn stalled at steering={cmd.steering:+.2f} (below carpet stiction); "
-                            "use FIRM steering (±0.85) with a SHORT pulse (0.12-0.16s)!"
+                            "BLOCKED while driving forward (likely bumped hexapod leg/obstacle)! "
+                            "Do NOT keep pushing forward — BACK UP (throttle=-0.85, dur=0.18s), "
+                            "then turn away and orbit wider around it!"
                         )
                     else:
-                        advisories.append(
-                            "Robot barely moved (carpet stiction); use firm torque (0.80-0.90) with a slightly longer pulse."
-                        )
+                        self.duration_scale = min(1.15, round(self.duration_scale + 0.10, 3))
+                        errors.append("STALLED")
+                        if abs(cmd.throttle) < 0.2 and abs(cmd.steering) < 0.75:
+                            advisories.append(
+                                f"Spot-turn stalled at steering={cmd.steering:+.2f} (below carpet stiction); "
+                                "use FIRM steering (±0.85) with a SHORT pulse (0.12-0.16s)!"
+                            )
+                        else:
+                            advisories.append(
+                                "Robot barely moved (carpet stiction); if blocked by an obstacle BACK UP first, "
+                                "otherwise use firm torque (0.85) with a slightly longer pulse."
+                            )
+                elif dist >= 0.025 or cmd.throttle < 0.0:
+                    # Cleared obstacle / successfully moved -> reset consecutive forward stall counter
+                    self.consecutive_forward_stalls = 0
 
         if self.ever_locked and self.lost_frames >= self.max_lost_frames:
             errors.append("TARGET_LOST")
@@ -1079,6 +1113,28 @@ class DriveGuardrail:
         raw_dur = max(0.10, min(dur_cap, float(duration_s) * self.duration_scale))
         if is_spot_turn and float(duration_s) > self.max_turn_s:
             flags.append("SPOT_TURN_DUR_CAP")
+
+        # 1.5) Anti-ramming bump recovery: if the robot already stalled pushing forward into an
+        #      obstacle/leg (or twice in a row), refuse another forward push and BACK UP automatically!
+        near_obs_now = (
+            cur is not None
+            and cur.obstacle_distance is not None
+            and cur.obstacle_distance < (cur.obstacle_radius + 0.18)
+        )
+        if thr > 0.20 and (
+            self.consecutive_forward_stalls >= 2
+            or (self.consecutive_forward_stalls >= 1 and near_obs_now)
+        ):
+            self.obstacle_interventions += 1
+            self.consecutive_forward_stalls = 0
+            return GuardedCommand(
+                throttle=round(-min(0.85, self.max_throttle), 3),
+                steering=0.0,
+                duration_s=min(0.20, self.max_hold_s),
+                overridden=True,
+                reason="BUMP_GUARD: stalled pushing forward into obstacle; auto-reversing to clear it",
+                flags=("BUMP_GUARD", "AUTO_BACKOFF"),
+            )
 
         heading = self.effective_heading(cur)
 
