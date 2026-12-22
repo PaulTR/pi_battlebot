@@ -125,7 +125,9 @@ def build_live_system_instruction(
         "either a pure spot-turn (`throttle=0, steering=±0.85, hold_seconds=0.12..0.19`) to aim at "
         "the Orbit Guidance tangent heading, OR a straight forward step (`throttle=0.80, steering=0.0, hold_seconds=0.14..0.18`).\n"
         "- Follow the `Orbit guidance` line in [TELEMETRY] — pick ONE orbit direction (CCW or CW) and "
-        "stick with it until you complete the full 360° loop around the blue hexapod!\n"
+        "stick with it until you complete the full 360° loop around the blue hexapod! "
+        "Whenever `Orbit guidance` says ALIGNED (within ±30°), IMMEDIATELY drive FORWARD—do NOT keep "
+        "wiggling CW/CCW in place trying to hit 0°!\n"
         "- A local safety guardrail monitors the camera and may clamp/override commands near frame edges "
         "or obstacles; follow any [GUARDRAIL] or [TELEMETRY] messages immediately.\n"
         "DRIVING RULES:\n"
@@ -161,7 +163,7 @@ async def _run_live_session_async(
     model: str = LIVE_MODEL,
     socket_path: Path = DEFAULT_SOCKET_PATH,
     video_fps: float = 1.5,
-    max_duration_s: float = 90.0,
+    max_duration_s: float = 0.0,  # 0 = run until task_complete (or Ctrl-C / 'stop')
     max_hold_s: float = DEFAULT_LIVE_MAX_HOLD_S,
     max_throttle: float = DEFAULT_LIVE_MAX_THROTTLE,
     max_steering: float = DEFAULT_LIVE_MAX_STEERING,
@@ -262,12 +264,14 @@ async def _run_live_session_async(
         "summary": "",
     }
     last_tool_time = [time.monotonic()]
+    last_motion_done_s = [0.0]
     target_lost_announced = [False]
     frame_interval = 1.0 / max(0.5, min(5.0, video_fps))
 
+    dur_label = "unlimited" if max_duration_s <= 0 else f"{max_duration_s:.0f}s"
     print(
         f"=== pc-radio Gemini Live Pilot ({model} @ {video_fps:.1f} fps, thinking={thinking_level}, "
-        f"guard={'ON' if enable_guard else 'OFF'}, "
+        f"duration={dur_label}, guard={'ON' if enable_guard else 'OFF'}, "
         f"caps=thr:{active_guard.max_throttle:.2f}/str:{active_guard.max_steering:.2f}/"
         f"hold:{active_guard.max_hold_s:.2f}s/turn:{active_guard.max_turn_s:.2f}s) ==="
     )
@@ -328,6 +332,9 @@ async def _run_live_session_async(
                                             "hold_s": hold,
                                         },
                                     )
+                                    # Wait briefly past hold_s before letting video_loop grade this move,
+                                    # preventing async phase-lag from misattributing motion to the wrong tool!
+                                    last_motion_done_s[0] = time.monotonic() + hold + 0.35
                                     print(
                                         f"[Tool #{stats['tool_calls']}] set_drive "
                                         f"thr={thr:+.2f} str={ste:+.2f} hold={hold:.2f}s | {note}",
@@ -407,6 +414,9 @@ async def _run_live_session_async(
             async def _check_frame_guard(jpeg_bytes: bytes, *, send_telemetry: bool = False) -> bool:
                 """Run local visual tracker on live frame; trigger immediate edge/lost-target recovery."""
                 if not enable_guard or active_tracker is None:
+                    return True
+                # Skip error-grading frames captured mid-move/pre-settle so stale motion isn't misattributed!
+                if time.monotonic() < last_motion_done_s[0]:
                     return True
                 obs = await asyncio.to_thread(active_tracker.observe_jpeg, jpeg_bytes)
                 report = active_guard.observe(obs)
@@ -489,7 +499,7 @@ async def _run_live_session_async(
                 )
 
                 while not done_event.is_set():
-                    if (time.monotonic() - t_start) >= max_duration_s:
+                    if max_duration_s > 0 and (time.monotonic() - t_start) >= max_duration_s:
                         print(f"\n[Live] Reached max duration ({max_duration_s:.0f}s) — stopping.")
                         done_event.set()
                         return
@@ -567,7 +577,7 @@ def run_live_ai_driver(
     model: str = LIVE_MODEL,
     socket_path: Path = DEFAULT_SOCKET_PATH,
     video_fps: float = 1.5,
-    max_duration_s: float = 90.0,
+    max_duration_s: float = 0.0,  # 0 = run until task_complete (or Ctrl-C / 'stop')
     max_hold_s: float = DEFAULT_LIVE_MAX_HOLD_S,
     max_throttle: float = DEFAULT_LIVE_MAX_THROTTLE,
     max_steering: float = DEFAULT_LIVE_MAX_STEERING,

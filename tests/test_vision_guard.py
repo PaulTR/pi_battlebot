@@ -297,7 +297,7 @@ def test_off_frame_backtrack_then_target_lost_stops_safely() -> None:
     )
     telem = guard_orbit.format_telemetry_for_prompt()
     assert "Orbit guidance:" in telem
-    assert "CCW circle around obstacle aim RIGHT (+0°" in telem
+    assert "CCW circle around obstacle aim RIGHT (+0°, ALIGNED within ±30° -> DRIVE FORWARD NOW" in telem
     assert "CW circle aim LEFT (+180°" in telem
 
     # After 3 failed backtrack frames (lost_frames == max_lost_frames == 4) -> TARGET_LOST stops safely!

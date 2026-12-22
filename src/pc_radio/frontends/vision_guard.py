@@ -797,6 +797,7 @@ class DriveGuardrail:
     steering_trim: float = 0.0
     lost_frames: int = 0
     consecutive_forward_stalls: int = 0
+    consecutive_spot_turns: int = 0
     ever_locked: bool = False
     prev_obs: ArenaObservation | None = None
     last_obs: ArenaObservation | None = None
@@ -897,9 +898,14 @@ class DriveGuardrail:
                         f"auto-shortened duration_scale={self.duration_scale:.2f}."
                     )
 
-                # 2) Wrong turn sign detector (only on mostly-spot turns so forward curves don't false-trigger)
+                # 2) Wrong turn sign detector — skip once startup calibration already verified wiring polarity
+                #    (prevents async video phase-lag in live-drive from causing CW/CCW ping-pong loops!)
+                wiring_verified_ok = (
+                    self.calibration is not None and not self.calibration.steering_sign_inverted
+                )
                 if (
-                    d_heading is not None
+                    not wiring_verified_ok
+                    and d_heading is not None
                     and abs(cmd.steering) >= 0.25
                     and abs(cmd.throttle) <= 0.35
                     and abs(d_heading) >= 18.0
@@ -1263,6 +1269,11 @@ class DriveGuardrail:
         # Any steering command invalidates cached/inferred heading so we never feed stale angles!
         if abs(cmd.steering) >= 0.20:
             self.inferred_heading_deg = None
+        # Track consecutive spot-turns so we can nudge Gemini out of in-place wiggling
+        if abs(cmd.throttle) < 0.20 and abs(cmd.steering) >= 0.35:
+            self.consecutive_spot_turns += 1
+        elif abs(cmd.throttle) >= 0.35:
+            self.consecutive_spot_turns = 0
         # Only push AI-initiated moves started while visible (never overridden recovery moves!)
         # so backtrack always unwinds the real move that drove off-camera instead of undoing EDGE_GUARD.
         if (
@@ -1340,20 +1351,33 @@ class DriveGuardrail:
                     # Orbiting CCW around obstacle keeps obstacle 90° to robot's LEFT -> tangent = bearing_obs + 90°
                     ccw_tan = wrap_angle_deg(bearing_obs + 90.0)
                     d_ccw_tan = wrap_angle_deg(ccw_tan - hdg)
-                    ccw_turn_dir = "CW (+)" if d_ccw_tan >= 0 else "CCW (-)"
                     # Orbiting CW around obstacle keeps obstacle 90° to robot's RIGHT -> tangent = bearing_obs - 90°
                     cw_tan = wrap_angle_deg(bearing_obs - 90.0)
                     d_cw_tan = wrap_angle_deg(cw_tan - hdg)
-                    cw_turn_dir = "CW (+)" if d_cw_tan >= 0 else "CCW (-)"
+
+                    def _orbit_action(tan_deg: float, err_deg: float) -> str:
+                        if abs(err_deg) <= 30.0:
+                            return (
+                                f"aim {compass_label(tan_deg)} ({tan_deg:+.0f}°, ALIGNED within ±30° -> "
+                                "DRIVE FORWARD NOW, do NOT spot-turn!)"
+                            )
+                        t_dir = "CW (+)" if err_deg >= 0 else "CCW (-)"
+                        return f"aim {compass_label(tan_deg)} ({tan_deg:+.0f}°, turn {t_dir} {abs(err_deg):.0f}°)"
+
                     lines.append(
                         f"  - Relative angles (0°=RIGHT, +90°=DOWN, -90°=UP): "
                         f"obstacle is {compass_label(bearing_obs)} ({bearing_obs:+.0f}°, turn {obs_turn_dir} {abs(d_obs):.0f}° to face it)."
                     )
                     lines.append(
                         f"  - Orbit guidance: "
-                        f"for CCW circle around obstacle aim {compass_label(ccw_tan)} ({ccw_tan:+.0f}°, turn {ccw_turn_dir} {abs(d_ccw_tan):.0f}°); "
-                        f"for CW circle aim {compass_label(cw_tan)} ({cw_tan:+.0f}°, turn {cw_turn_dir} {abs(d_cw_tan):.0f}°)."
+                        f"for CCW circle around obstacle {_orbit_action(ccw_tan, d_ccw_tan)}; "
+                        f"for CW circle {_orbit_action(cw_tan, d_cw_tan)}."
                     )
+                    if self.consecutive_spot_turns >= 3:
+                        lines.append(
+                            f"  - ANTI-WIGGLE: You already did {self.consecutive_spot_turns} spot-turns in place — "
+                            "stop micro-adjusting heading and DRIVE FORWARD if reasonably clear!"
+                        )
 
         rep = self.last_report
         if self.last_cmd is not None and rep.distance is not None:

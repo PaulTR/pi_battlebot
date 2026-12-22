@@ -492,7 +492,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_AI_THINKING_LEVEL,
         help=f"Gemini thinking level (default: {DEFAULT_AI_THINKING_LEVEL} for fastest real-time driving)",
     )
-    p_ai.add_argument("--max-steps", type=int, default=40)
+    p_ai.add_argument(
+        "--max-steps",
+        type=int,
+        default=0,
+        help="Optional step cap (default: 0 = unlimited until goal complete or Ctrl-C)",
+    )
     p_ai.add_argument(
         "--max-hold-s",
         type=float,
@@ -549,7 +554,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_live.add_argument("--model", default=LIVE_MODEL, help=f"Live API model (default: {LIVE_MODEL})")
     p_live.add_argument("--fps", type=float, default=1.5, help="Video stream FPS to Gemini Live (default: 1.5)")
-    p_live.add_argument("--max-seconds", type=float, default=90.0, help="Hard session duration cap (default: 90s)")
+    p_live.add_argument(
+        "--max-seconds",
+        type=float,
+        default=0.0,
+        help="Optional session duration cap in seconds (default: 0 = unlimited until goal complete or Ctrl-C)",
+    )
     p_live.add_argument(
         "--max-hold-s",
         type=float,

@@ -184,7 +184,7 @@ def run_fast_ai_driver(
     model: str = DEFAULT_AI_MODEL,
     thinking_level: str = DEFAULT_AI_THINKING_LEVEL,
     socket_path: Path = DEFAULT_SOCKET_PATH,
-    max_steps: int = 40,
+    max_steps: int = 0,  # 0 = unlimited until goal complete (or Ctrl-C / SwD UP)
     continuous: bool = False,
     max_hold_s: float = DEFAULT_AI_MAX_HOLD_S,
     max_throttle: float = DEFAULT_AI_MAX_THROTTLE,
@@ -271,7 +271,9 @@ def run_fast_ai_driver(
                     flush=True,
                 )
 
-        for step_idx in range(1, max_steps + 1):
+        step_idx = 0
+        while max_steps <= 0 or step_idx < max_steps:
+            step_idx += 1
             t0 = time.monotonic()
             jpeg = frame_provider()
 
@@ -329,8 +331,9 @@ def run_fast_ai_driver(
             decisions.append(decision)
             latency_ms = (time.monotonic() - t0) * 1000.0
 
+            step_cap_str = f"{max_steps}" if max_steps > 0 else "∞"
             print(
-                f"[{step_idx:02d}/{max_steps} | {latency_ms:5.0f}ms | {len(jpeg)//1024}KB] "
+                f"[{step_idx:02d}/{step_cap_str} | {latency_ms:5.0f}ms | {len(jpeg)//1024}KB] "
                 f"phase={decision.phase:<16} thr={decision.throttle:+.2f} "
                 f"str={decision.steering:+.2f} dur={decision.duration_s:.2f}s "
                 f"done={decision.done} | {decision.note}",
