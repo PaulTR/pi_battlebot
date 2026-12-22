@@ -408,6 +408,18 @@ def test_startup_calibration_measures_turns_straight_drift_and_tunes_guardrail()
                 obstacle_y=0.35,
                 obstacle_radius=0.14,
             ),
+            # 5) after opposite return pulse (-0.85, 0.20s) -> back near start (0.46, 0.72)
+            ArenaObservation(
+                robot_detected=True,
+                robot_x=0.46,
+                robot_y=0.72,
+                marker_detected=True,
+                heading_deg=12.0,
+                obstacle_detected=True,
+                obstacle_x=0.55,
+                obstacle_y=0.35,
+                obstacle_radius=0.14,
+            ),
         ]
     )
 
@@ -428,7 +440,10 @@ def test_startup_calibration_measures_turns_straight_drift_and_tunes_guardrail()
         verbose=False,
     )
     assert isinstance(cal, StartupCalibration)
-    assert cal.pulses_run == 4  # 0.16s CW stall + 0.22s CW retry + 0.22s CCW + 0.20s forward
+    assert cal.pulses_run == 5  # 0.16s CW stall + 0.22s CW retry + 0.22s CCW + 0.20s out + 0.20s return
+    assert abs(moves[-2]["throttle"]) > 0.0
+    assert moves[-1]["throttle"] == pytest.approx(-moves[-2]["throttle"])
+    assert moves[-1]["seconds"] == pytest.approx(moves[-2]["seconds"])
     assert cal.cw_deg_per_s == pytest.approx(300.0, abs=2.0)
     assert cal.ccw_deg_per_s == pytest.approx(272.7, abs=2.0)
     assert cal.drive_dist_per_s == pytest.approx(0.70, abs=0.05)
@@ -452,6 +467,7 @@ def test_startup_calibration_reverses_when_facing_edge() -> None:
             ArenaObservation(robot_detected=True, robot_x=0.86, robot_y=0.55, heading_deg=45.0),
             ArenaObservation(robot_detected=True, robot_x=0.86, robot_y=0.55, heading_deg=0.0),
             ArenaObservation(robot_detected=True, robot_x=0.72, robot_y=0.55, heading_deg=0.0),
+            ArenaObservation(robot_detected=True, robot_x=0.85, robot_y=0.55, heading_deg=0.0),
         ]
     )
 
@@ -467,8 +483,9 @@ def test_startup_calibration_reverses_when_facing_edge() -> None:
         verbose=False,
     )
     assert cal is not None
-    # Pulse 3 must choose REVERSE (-0.85) away from the right edge rather than driving off-camera!
-    assert moves[-1]["throttle"] < 0.0
+    # Pulse 3 chooses REVERSE (-0.85) away from the right edge, then Pulse 4 returns FORWARD (+0.85)!
+    assert moves[-2]["throttle"] < 0.0
+    assert moves[-1]["throttle"] > 0.0
 
 
 def test_live_driver_injects_startup_calibration_into_system_instruction(
@@ -499,6 +516,7 @@ def test_live_driver_injects_startup_calibration_into_system_instruction(
         ArenaObservation(robot_detected=True, robot_x=0.45, robot_y=0.72, heading_deg=50.0),
         ArenaObservation(robot_detected=True, robot_x=0.45, robot_y=0.72, heading_deg=0.0),
         ArenaObservation(robot_detected=True, robot_x=0.58, robot_y=0.72, heading_deg=0.0),
+        ArenaObservation(robot_detected=True, robot_x=0.46, robot_y=0.72, heading_deg=0.0),
     ]
     idx = [0]
 

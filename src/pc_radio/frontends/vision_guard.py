@@ -567,7 +567,8 @@ def run_startup_calibration(
     if verbose:
         hdg_s = f"{obs.heading_deg:+.0f}°({compass_label(obs.heading_deg)})" if obs.heading_deg is not None else "?"
         print(
-            f"[Calibrate] Starting 3-pulse self-calibration from pos=({obs.robot_x:.2f},{obs.robot_y:.2f}) hdg={hdg_s}...",
+            f"[Calibrate] Starting 4-pulse self-calibration (CW/CCW + out/back) from "
+            f"pos=({obs.robot_x:.2f},{obs.robot_y:.2f}) hdg={hdg_s}...",
             flush=True,
         )
 
@@ -642,7 +643,7 @@ def run_startup_calibration(
                 notes.append("marker hidden after CCW pulse")
                 break
 
-    # 3) Pulse 3: Safe straight translation away from edges & blue obstacle
+    # 3) Pulse 3 + Pulse 4: Safe straight translation away from edges/obstacle, then opposite return!
     drive_dist_per_s: float | None = None
     drive_step_12_s: float | None = None
     drive_step_18_s: float | None = None
@@ -655,6 +656,7 @@ def run_startup_calibration(
             if verbose:
                 print("  [Calibrate] Skipped straight pulse (robot too close to edge/obstacle).", flush=True)
         else:
+            straight_dur_used: float | None = None
             for try_dur in (0.20, 0.26):
                 prev_x, prev_y, prev_hdg = obs.robot_x, obs.robot_y, obs.heading_deg
                 next_obs = do_move(safe_thr, 0.0, try_dur)
@@ -670,6 +672,7 @@ def run_startup_calibration(
                 ):
                     dist = math.hypot(obs.robot_x - prev_x, obs.robot_y - prev_y)
                     if dist >= 0.025:
+                        straight_dur_used = try_dur
                         drive_dist_per_s = round(dist / try_dur, 3)
                         drive_step_12_s = _estimate_pulse_duration(
                             try_dur, dist, 0.12, min_s=0.14, max_s=0.30
@@ -691,6 +694,23 @@ def run_startup_calibration(
                 else:
                     notes.append("robot lost during straight calibration pulse")
                     break
+
+            # Pulse 4: Execute the opposite straight move to return the robot back near its start pose!
+            if straight_dur_used is not None:
+                ret_obs = do_move(-safe_thr, 0.0, straight_dur_used)
+                if ret_obs is not None:
+                    obs = ret_obs
+                    if verbose and obs.robot_detected:
+                        hdg_s = (
+                            f"{obs.heading_deg:+.0f}°({compass_label(obs.heading_deg)})"
+                            if obs.heading_deg is not None
+                            else "?"
+                        )
+                        print(
+                            f"  [Calibrate] Return   ({-safe_thr:+.2f}, {straight_dur_used:.2f}s) -> "
+                            f"pos=({obs.robot_x:.2f},{obs.robot_y:.2f}) hdg={hdg_s}",
+                            flush=True,
+                        )
 
     cal = StartupCalibration(
         cw_deg_per_s=cw_deg_per_s,

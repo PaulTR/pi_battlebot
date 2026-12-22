@@ -41,7 +41,7 @@ class RadioDaemonServer:
         max_move_s: float = 1.5,
         max_sequence_s: float = 3.0,
         max_weapon_s: float = 1.5,
-        settle_s: float = 0.35,
+        settle_s: float = 0.45,
         enable_camera: bool = False,
         camera: PersistentCamera | None = None,
     ) -> None:
@@ -296,10 +296,10 @@ class RadioDaemonServer:
         wait_fresh = bool(req.get("wait_fresh", True))
         include_b64 = bool(req.get("include_base64", False))
         out_path = req.get("path")
-        # Flush 3 frames (~200 ms @ 15 fps) right after a recent robot move so any buffered V4L2
-        # frames captured before the robot finished stopping are discarded!
-        recently_moved = (time.monotonic() - self._last_motion_end_s) < 0.75
-        flush_frames = int(req.get("flush_frames", 3 if (wait_fresh and recently_moved) else 1))
+        # Flush 5 frames (~330 ms @ 15 fps) right after a recent robot move so every buffered V4L2
+        # and ffmpeg pipe frame captured before the robot fully stopped is completely discarded!
+        recently_moved = (time.monotonic() - self._last_motion_end_s) < 1.0
+        flush_frames = int(req.get("flush_frames", 5 if (wait_fresh and recently_moved) else 1))
         t0 = time.monotonic()
         try:
             if out_path:
