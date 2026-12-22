@@ -29,7 +29,7 @@ import math
 import shutil
 import subprocess
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Callable, Literal
 
 MarkerColor = Literal["yellow", "orange", "green", "none"]
 
@@ -339,20 +339,36 @@ class ArenaTracker:
         heading_deg: float | None = None
 
         if marker_detected and mx is not None and my is not None:
-            # Find dark robot chassis pixels in a local window around the front tape
+            # Find dark robot chassis pixels tightly adjacent to the front tape, EXCLUDING the
+            # blue hexapod's own dark servos so a robot behind the hexapod never gets paired with
+            # the hexapod body (which would produce a fake -90° UP heading!).
             px_x = int(round(mx * width))
             px_y = int(round(my * height))
-            local_win = max(12, width // 7)
+            local_win = max(10, width // 12)
             local_dark = [
                 (nx, ny)
                 for ny in range(max(2, px_y - local_win), min(height - 2, px_y + local_win + 1))
                 for nx in range(max(2, px_x - local_win), min(width - 2, px_x + local_win + 1))
                 if (nx, ny) in dark_set
+                and (
+                    not obs_detected
+                    or ox is None
+                    or oy is None
+                    or math.hypot(nx / width - ox, ny / height - oy) > max(0.14, obs_radius * 1.05)
+                )
             ]
             local_comps = _connected_components(local_dark)
-            min_local_px = max(10, (width * height) // 900)
-            if local_comps and len(local_comps[0]) >= min_local_px:
-                dc = local_comps[0]
+            min_local_px = max(8, (width * height) // 1400)
+            valid_local = [c for c in local_comps if len(c) >= min_local_px]
+            if valid_local:
+                # Prefer the dark cluster CLOSEST to the yellow front tape (not merely largest)
+                dc = min(
+                    valid_local,
+                    key=lambda c: math.hypot(
+                        _centroid(c, width, height)[0] - mx,
+                        _centroid(c, width, height)[1] - my,
+                    ),
+                )
                 bx, by = _centroid(dc, width, height)
                 chassis_px = len(dc)
                 rx, ry = bx, by
@@ -392,6 +408,310 @@ class ArenaTracker:
             obstacle_pixels=obs_px,
             median_luma=med_luma,
         )
+
+
+@dataclass(frozen=True)
+class StartupCalibration:
+    """Measured floor/battery kinematics from the 3-pulse startup self-calibration."""
+
+    cw_deg_per_s: float | None = None
+    ccw_deg_per_s: float | None = None
+    cw_45_s: float | None = None
+    cw_90_s: float | None = None
+    ccw_45_s: float | None = None
+    ccw_90_s: float | None = None
+    drive_dist_per_s: float | None = None
+    drive_step_12_s: float | None = None
+    drive_step_18_s: float | None = None
+    straight_drift_deg: float | None = None
+    steering_sign_inverted: bool = False
+    cal_throttle: float = 0.85
+    cal_steering: float = 0.85
+    pulses_run: int = 0
+    notes: tuple[str, ...] = ()
+
+    def format_for_prompt(self) -> str:
+        lines = [
+            f"STARTUP CALIBRATION (measured live on THIS floor/battery at thr={self.cal_throttle:.2f}, str={self.cal_steering:.2f}):"
+        ]
+        if self.cw_45_s is not None and self.cw_90_s is not None and self.cw_deg_per_s is not None:
+            lines.append(
+                f"  - Turn CW  (str=+{self.cal_steering:.2f}): ~{self.cw_deg_per_s:.0f}°/s -> "
+                f"45° ≈ {self.cw_45_s:.2f}s, 90° ≈ {self.cw_90_s:.2f}s."
+            )
+        if self.ccw_45_s is not None and self.ccw_90_s is not None and self.ccw_deg_per_s is not None:
+            lines.append(
+                f"  - Turn CCW (str=-{self.cal_steering:.2f}): ~{self.ccw_deg_per_s:.0f}°/s -> "
+                f"45° ≈ {self.ccw_45_s:.2f}s, 90° ≈ {self.ccw_90_s:.2f}s."
+            )
+        if (
+            self.drive_step_12_s is not None
+            and self.drive_step_18_s is not None
+            and self.drive_dist_per_s is not None
+        ):
+            drift_note = (
+                f" (straight drift={self.straight_drift_deg:+.0f}°)"
+                if self.straight_drift_deg is not None
+                else ""
+            )
+            lines.append(
+                f"  - Straight (thr=±{self.cal_throttle:.2f}): ~{self.drive_dist_per_s:.2f} frame-widths/s{drift_note} -> "
+                f"short step (~0.12) ≈ {self.drive_step_12_s:.2f}s, medium step (~0.18) ≈ {self.drive_step_18_s:.2f}s."
+            )
+        if self.steering_sign_inverted:
+            lines.append(
+                "  - WARNING: Calibration observed OPPOSITE turn sign to commanded steering! Adapt immediately."
+            )
+        if len(lines) == 1:
+            lines.append("  - Calibration incomplete (robot/marker did not yield full delta); use default short pulses.")
+        return "\n".join(lines)
+
+
+def _estimate_pulse_duration(
+    meas_dur_s: float,
+    meas_mag: float,
+    target_mag: float,
+    *,
+    dead_time_s: float = 0.06,
+    min_s: float = 0.10,
+    max_s: float = 0.34,
+) -> float:
+    """Estimate pulse duration for a target angle/distance accounting for carpet breakaway dead-time."""
+    if meas_mag <= 1e-6:
+        return round(min(max_s, max(min_s, meas_dur_s)), 3)
+    active = max(0.03, meas_dur_s - dead_time_s)
+    est = dead_time_s + active * (target_mag / meas_mag)
+    return round(max(min_s, min(max_s, est)), 3)
+
+
+def _pick_safe_calibration_throttle(
+    obs: ArenaObservation,
+    cal_throttle: float,
+) -> float | None:
+    """Choose +cal_throttle (forward) or -cal_throttle (reverse) heading away from edges & obstacle."""
+    if not obs.robot_detected or obs.robot_x is None or obs.robot_y is None:
+        return None
+    if obs.heading_deg is None:
+        # Without heading, only attempt a short move if well inside the arena and clear of obstacle
+        margin = obs.min_edge_margin or 0.0
+        obs_d = obs.obstacle_distance
+        if margin >= 0.24 and (obs_d is None or obs_d >= obs.obstacle_radius + 0.16):
+            return cal_throttle
+        return None
+
+    def score_dir(sign: float) -> float:
+        rad = math.radians(obs.heading_deg if sign > 0 else obs.heading_deg + 180.0)
+        nx = obs.robot_x + 0.18 * math.cos(rad)
+        ny = obs.robot_y + 0.18 * math.sin(rad)
+        edge_m = min(nx, 1.0 - nx, ny, 1.0 - ny)
+        if edge_m < 0.14:
+            return -1.0
+        obs_clear = 1.0
+        if obs.obstacle_detected and obs.obstacle_x is not None and obs.obstacle_y is not None:
+            # Check midpoint and endpoint so we never drive through the blue hexapod
+            mx = obs.robot_x + 0.09 * math.cos(rad)
+            my = obs.robot_y + 0.09 * math.sin(rad)
+            d_end = math.hypot(nx - obs.obstacle_x, ny - obs.obstacle_y)
+            d_mid = math.hypot(mx - obs.obstacle_x, my - obs.obstacle_y)
+            min_d = min(d_end, d_mid)
+            if min_d < obs.obstacle_radius + 0.10:
+                return -1.0
+            obs_clear = min_d
+        return edge_m + 0.5 * obs_clear
+
+    fwd_score = score_dir(+1.0)
+    rev_score = score_dir(-1.0)
+    if fwd_score < 0 and rev_score < 0:
+        return None
+    return cal_throttle if fwd_score >= rev_score else -cal_throttle
+
+
+def run_startup_calibration(
+    tracker: ArenaTracker,
+    frame_provider: Callable[[], bytes],
+    command_sender: Callable[[dict[str, Any]], dict[str, Any]],
+    *,
+    cal_throttle: float = 0.85,
+    cal_steering: float = 0.85,
+    verbose: bool = True,
+) -> StartupCalibration | None:
+    """Run a fast, safe 3-pulse closed-loop calibration (CW turn, CCW turn, safe straight step).
+
+    Measures real-world turn rates (deg/s), straight travel speed (frame-widths/s), and motor drift
+    on the current carpet/battery before handing control to Gemini.
+    """
+    notes: list[str] = []
+    pulses = 0
+
+    def snap_obs() -> ArenaObservation | None:
+        jpeg = frame_provider()
+        return tracker.observe_jpeg(jpeg)
+
+    def do_move(thr: float, ste: float, dur: float) -> ArenaObservation | None:
+        nonlocal pulses
+        pulses += 1
+        res = command_sender(
+            {"cmd": "move", "throttle": thr, "steering": ste, "seconds": dur}
+        )
+        if not res.get("ok"):
+            notes.append(f"move failed: {res.get('error')}")
+            return None
+        return snap_obs()
+
+    obs = snap_obs()
+    if obs is None or not obs.robot_detected:
+        if verbose:
+            print("[Calibrate] Robot not detected on initial frame — skipping startup calibration.", flush=True)
+        return None
+
+    if verbose:
+        hdg_s = f"{obs.heading_deg:+.0f}°({compass_label(obs.heading_deg)})" if obs.heading_deg is not None else "?"
+        print(
+            f"[Calibrate] Starting 3-pulse self-calibration from pos=({obs.robot_x:.2f},{obs.robot_y:.2f}) hdg={hdg_s}...",
+            flush=True,
+        )
+
+    cw_deg_per_s: float | None = None
+    cw_45_s: float | None = None
+    cw_90_s: float | None = None
+    ccw_deg_per_s: float | None = None
+    ccw_45_s: float | None = None
+    ccw_90_s: float | None = None
+    steering_inverted = False
+
+    # 1) Pulse 1: CW spot-turn (+cal_steering)
+    cw_dur_used = 0.16
+    if obs.heading_deg is not None:
+        for try_dur in (0.16, 0.22):
+            prev_hdg = obs.heading_deg
+            next_obs = do_move(0.0, cal_steering, try_dur)
+            if next_obs is None:
+                break
+            obs = next_obs
+            if prev_hdg is not None and obs.heading_deg is not None:
+                delta = wrap_angle_deg(obs.heading_deg - prev_hdg)
+                if abs(delta) >= 10.0:
+                    cw_dur_used = try_dur
+                    cw_deg_per_s = round(abs(delta) / try_dur, 1)
+                    cw_45_s = _estimate_pulse_duration(try_dur, abs(delta), 45.0, min_s=0.10, max_s=0.26)
+                    cw_90_s = _estimate_pulse_duration(try_dur, abs(delta), 90.0, min_s=0.14, max_s=0.34)
+                    if delta < -12.0:
+                        steering_inverted = True
+                        notes.append(f"CW pulse rotated {delta:+.0f}° (inverted sign!)")
+                    if verbose:
+                        print(
+                            f"  [Calibrate] CW  (+{cal_steering:.2f}, {try_dur:.2f}s) -> {delta:+.0f}° "
+                            f"(~{cw_deg_per_s:.0f}°/s | 45°≈{cw_45_s:.2f}s, 90°≈{cw_90_s:.2f}s)",
+                            flush=True,
+                        )
+                    break
+                notes.append(f"CW {try_dur:.2f}s barely rotated ({delta:+.0f}°)")
+            else:
+                notes.append("marker hidden after CW pulse")
+                break
+    else:
+        notes.append("initial heading unknown (marker not visible); skipped turn rate calibration")
+
+    # 2) Pulse 2: CCW spot-turn (-cal_steering) — also restores heading near start!
+    if obs is not None and obs.heading_deg is not None:
+        ccw_tries = (cw_dur_used, 0.22) if cw_dur_used < 0.22 else (0.22,)
+        for try_dur in ccw_tries:
+            prev_hdg = obs.heading_deg
+            next_obs = do_move(0.0, -cal_steering, try_dur)
+            if next_obs is None:
+                break
+            obs = next_obs
+            if prev_hdg is not None and obs.heading_deg is not None:
+                delta = wrap_angle_deg(obs.heading_deg - prev_hdg)
+                if abs(delta) >= 10.0:
+                    ccw_deg_per_s = round(abs(delta) / try_dur, 1)
+                    ccw_45_s = _estimate_pulse_duration(try_dur, abs(delta), 45.0, min_s=0.10, max_s=0.26)
+                    ccw_90_s = _estimate_pulse_duration(try_dur, abs(delta), 90.0, min_s=0.14, max_s=0.34)
+                    if delta > 12.0:
+                        steering_inverted = True
+                        notes.append(f"CCW pulse rotated {delta:+.0f}° (inverted sign!)")
+                    if verbose:
+                        print(
+                            f"  [Calibrate] CCW (-{cal_steering:.2f}, {try_dur:.2f}s) -> {delta:+.0f}° "
+                            f"(~{ccw_deg_per_s:.0f}°/s | 45°≈{ccw_45_s:.2f}s, 90°≈{ccw_90_s:.2f}s)",
+                            flush=True,
+                        )
+                    break
+                notes.append(f"CCW {try_dur:.2f}s barely rotated ({delta:+.0f}°)")
+            else:
+                notes.append("marker hidden after CCW pulse")
+                break
+
+    # 3) Pulse 3: Safe straight translation away from edges & blue obstacle
+    drive_dist_per_s: float | None = None
+    drive_step_12_s: float | None = None
+    drive_step_18_s: float | None = None
+    straight_drift_deg: float | None = None
+
+    if obs is not None and obs.robot_detected:
+        safe_thr = _pick_safe_calibration_throttle(obs, cal_throttle)
+        if safe_thr is None:
+            notes.append("skipped straight pulse (too close to edge/obstacle)")
+            if verbose:
+                print("  [Calibrate] Skipped straight pulse (robot too close to edge/obstacle).", flush=True)
+        else:
+            for try_dur in (0.20, 0.26):
+                prev_x, prev_y, prev_hdg = obs.robot_x, obs.robot_y, obs.heading_deg
+                next_obs = do_move(safe_thr, 0.0, try_dur)
+                if next_obs is None:
+                    break
+                obs = next_obs
+                if (
+                    obs.robot_detected
+                    and prev_x is not None
+                    and prev_y is not None
+                    and obs.robot_x is not None
+                    and obs.robot_y is not None
+                ):
+                    dist = math.hypot(obs.robot_x - prev_x, obs.robot_y - prev_y)
+                    if dist >= 0.025:
+                        drive_dist_per_s = round(dist / try_dur, 3)
+                        drive_step_12_s = _estimate_pulse_duration(
+                            try_dur, dist, 0.12, min_s=0.14, max_s=0.30
+                        )
+                        drive_step_18_s = _estimate_pulse_duration(
+                            try_dur, dist, 0.18, min_s=0.18, max_s=0.36
+                        )
+                        if prev_hdg is not None and obs.heading_deg is not None:
+                            straight_drift_deg = round(wrap_angle_deg(obs.heading_deg - prev_hdg), 1)
+                        if verbose:
+                            drift_s = f" drift={straight_drift_deg:+.0f}°" if straight_drift_deg is not None else ""
+                            print(
+                                f"  [Calibrate] Straight ({safe_thr:+.2f}, {try_dur:.2f}s) -> dist={dist:.2f}{drift_s} "
+                                f"(~{drive_dist_per_s:.2f}/s | step0.12≈{drive_step_12_s:.2f}s, step0.18≈{drive_step_18_s:.2f}s)",
+                                flush=True,
+                            )
+                        break
+                    notes.append(f"straight {try_dur:.2f}s barely moved (dist={dist:.2f})")
+                else:
+                    notes.append("robot lost during straight calibration pulse")
+                    break
+
+    cal = StartupCalibration(
+        cw_deg_per_s=cw_deg_per_s,
+        ccw_deg_per_s=ccw_deg_per_s,
+        cw_45_s=cw_45_s,
+        cw_90_s=cw_90_s,
+        ccw_45_s=ccw_45_s,
+        ccw_90_s=ccw_90_s,
+        drive_dist_per_s=drive_dist_per_s,
+        drive_step_12_s=drive_step_12_s,
+        drive_step_18_s=drive_step_18_s,
+        straight_drift_deg=straight_drift_deg,
+        steering_sign_inverted=steering_inverted,
+        cal_throttle=cal_throttle,
+        cal_steering=cal_steering,
+        pulses_run=pulses,
+        notes=tuple(notes),
+    )
+    if verbose:
+        print(f"[Calibrate] Complete ({pulses} pulse(s)).\n", flush=True)
+    return cal
 
 
 @dataclass(frozen=True)
@@ -458,6 +778,7 @@ class DriveGuardrail:
     last_visible_obs: ArenaObservation | None = None
     last_cmd: ExecutedMove | None = None
     visible_move_history: list[ExecutedMove] = field(default_factory=list)
+    calibration: StartupCalibration | None = None
     last_report: ErrorReport = field(default_factory=ErrorReport)
     inferred_heading_deg: float | None = None
     overshoot_count: int = 0
@@ -465,6 +786,22 @@ class DriveGuardrail:
     obstacle_interventions: int = 0
     wrong_way_count: int = 0
     stall_count: int = 0
+
+    def apply_calibration(self, cal: StartupCalibration | None) -> None:
+        """Auto-tune turn/step duration limits and initial steering trim from live calibration."""
+        self.calibration = cal
+        if cal is None:
+            return
+        turn_90s = [t for t in (cal.cw_90_s, cal.ccw_90_s) if t is not None]
+        if turn_90s:
+            # Cap single spot-turns near the measured ~90° duration so tired batteries don't stall
+            # and fresh batteries don't wildly overspin!
+            self.max_turn_s = round(max(0.15, min(0.30, max(turn_90s))), 3)
+        if cal.drive_step_18_s is not None:
+            self.max_hold_s = round(max(0.20, min(0.36, cal.drive_step_18_s)), 3)
+        if cal.straight_drift_deg is not None and abs(cal.straight_drift_deg) >= 15.0:
+            trim_init = -0.06 if cal.straight_drift_deg > 0 else 0.06
+            self.steering_trim = max(-0.18, min(0.18, round(self.steering_trim + trim_init, 3)))
 
     def effective_heading(self, obs: ArenaObservation | None) -> float | None:
         if obs is not None and obs.heading_deg is not None:
@@ -516,17 +853,17 @@ class DriveGuardrail:
                 d_heading = round(wrap_angle_deg(obs.heading_deg - prev.heading_deg), 1)
 
             if cmd is not None and not cmd.overridden:
-                # 1) Overshoot / wild spin detector -> shorten PULSE DURATION (don't starve torque!)
+                # 1) Overshoot / wild spin detector -> shorten PULSE DURATION (floor 0.75 so carpet turns never starve!)
                 if d_heading is not None and abs(d_heading) > 65.0:
                     self.overshoot_count += 1
-                    self.duration_scale = max(0.50, round(self.duration_scale * 0.80, 3))
+                    self.duration_scale = max(0.75, round(self.duration_scale * 0.85, 3))
                     errors.append("OVERSHOT_TURN")
                     advisories.append(
                         f"Turned {d_heading:+.0f}° in {cmd.duration_s:.2f}s (too far); "
                         f"auto-shortened duration_scale={self.duration_scale:.2f} (keep firm torque, shorter pulse)."
                     )
                 if dist > 0.22:
-                    self.duration_scale = max(0.50, round(self.duration_scale * 0.82, 3))
+                    self.duration_scale = max(0.75, round(self.duration_scale * 0.85, 3))
                     errors.append("OVERSHOT_DISTANCE")
                     advisories.append(
                         f"Moved {dist:.2f} frame-widths in one step; "
@@ -564,9 +901,13 @@ class DriveGuardrail:
                         f"adjusted auto steering_trim={self.steering_trim:+.2f}."
                     )
 
-                # 4) Carpet friction stall detector -> nudge duration/gain up & advise firm torque!
+                # 4) Carpet friction stall detector -> nudge duration up & advise firm torque!
+                #    Skip false STALLED on spot-turns if heading wasn't measurable on both frames.
+                is_spot_turn_cmd = abs(cmd.throttle) < 0.20 and abs(cmd.steering) >= 0.35
+                can_judge_stall = (d_heading is not None) if is_spot_turn_cmd else True
                 if (
-                    cmd.duration_s >= 0.12
+                    can_judge_stall
+                    and cmd.duration_s >= 0.12
                     and (abs(cmd.throttle) >= 0.35 or abs(cmd.steering) >= 0.35)
                     and dist < 0.015
                     and (d_heading is None or abs(d_heading) < 7.0)
@@ -827,6 +1168,9 @@ class DriveGuardrail:
             overridden=cmd.overridden,
         )
         self.last_cmd = executed
+        # Any steering command invalidates cached/inferred heading so we never feed stale angles!
+        if abs(cmd.steering) >= 0.20:
+            self.inferred_heading_deg = None
         # Only push AI-initiated moves started while visible (never overridden recovery moves!)
         # so backtrack always unwinds the real move that drove off-camera instead of undoing EDGE_GUARD.
         if (
@@ -844,7 +1188,10 @@ class DriveGuardrail:
         if obs is None:
             return "MEASURED TELEMETRY: unavailable (visual tracker disabled)."
 
-        lines = ["MEASURED TELEMETRY (ground-truth camera tracker, coords 0.0..1.0):"]
+        lines: list[str] = []
+        if self.calibration is not None:
+            lines.append(self.calibration.format_for_prompt())
+        lines.append("MEASURED TELEMETRY (ground-truth camera tracker, coords 0.0..1.0):")
         if obs.robot_detected and obs.robot_x is not None and obs.robot_y is not None:
             hdg = self.effective_heading(obs)
             hdg_str = (

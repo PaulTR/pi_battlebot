@@ -40,12 +40,14 @@ pc-radio daemon --arm-drive --max-move-s 1.5
 
 ## 2. Verify Yellow-Tape Tracker & Closed-Loop Guardrail (1-Second Check)
 
-Before driving, verify that the local visual tracker locks onto your robot's **yellow front tape**, heading angle, and the blue obstacle:
+Before driving, verify that the local visual tracker locks onto your robot's **yellow front tape**, heading angle, and the blue obstacle (or run `pc-radio calibrate` standalone to inspect measured turn/drive speeds):
 ```bash
 source ~/pc-radio/.venv/bin/activate
 pc-radio track-check
+pc-radio calibrate
 ```
-Both `ai-drive` and `live-drive` automatically run this closed-loop guardrail (`--marker-color yellow`), providing:
+Both `ai-drive` and `live-drive` automatically run this **3-pulse startup self-calibration** (`--no-calibrate` to skip) and closed-loop guardrail (`--marker-color yellow`), providing:
+* **Live floor/battery calibration:** Measures real CW/CCW turn rates (deg/s), straight speed (frame-widths/s), and straight-line drift in ~3 seconds, feeds exact 45°/90°/step durations to Gemini, and auto-tunes guardrail caps & `steering_trim`.
 * **Firm carpet torque + short-pulse caps** (`--max-throttle 0.85`, `--max-steering 0.90`, `--max-hold-s 0.28`, spot-turn cap `0.18 s`) so turns always break carpet stiction without whipping off-camera.
 * **Real-time error detection & self-correction:** `OVERSHOT_TURN` / `OVERSHOT_DISTANCE` (auto-shortens pulse duration without starving torque), `VEER_DRIFT` (learns bounded auto steering trim), `WRONG_TURN_DIRECTION`, `STALLED`, `EDGE_GUARD` (auto-reverses/turns back to center with firm torque near camera edges), `OBSTACLE_GUARD`, **`OFF_FRAME_BACKTRACK`** (automatically backtracks up to 3 attempts if the robot rolls out of view before giving up), and `TARGET_LOST` (safe stop if still missing).
 

@@ -14,7 +14,14 @@ from pc_radio.core.env import require_gemini_api_key
 from pc_radio.core.types import RobotConfig
 from pc_radio.frontends.camera import PersistentCamera
 from pc_radio.frontends.daemon import DEFAULT_SOCKET_PATH, send_daemon_command
-from pc_radio.frontends.vision_guard import ArenaTracker, DriveGuardrail, MarkerColor
+from pc_radio.frontends.vision_guard import (
+    ArenaTracker,
+    DriveGuardrail,
+    MarkerColor,
+    StartupCalibration,
+    compass_label,
+    run_startup_calibration,
+)
 
 # Gemini Live 1 (GA Dec 2026): recommended production Live API model on v1beta
 # BidiGenerateContent WebSockets (drop-in upgrade over `gemini-4-live`, supporting
@@ -93,11 +100,16 @@ def build_live_tool_declarations(types_mod: Any) -> list[Any]:
     ]
 
 
-def build_live_system_instruction(goal: str) -> str:
+def build_live_system_instruction(
+    goal: str,
+    calibration: StartupCalibration | None = None,
+) -> str:
+    cal_block = f"{calibration.format_for_prompt()}\n" if calibration is not None else ""
     return (
         "You are a fast, real-time visual pilot driving a small combat robot on carpet using a live "
         "stationary, NON-MIRRORED overhead/angled camera feed.\n"
         f"MISSION GOAL: {goal}\n"
+        f"{cal_block}"
         "VERIFIED KINEMATICS (CRITICAL):\n"
         "- The camera is NOT mirrored.\n"
         "- `steering > 0` (+0.1 to +1.0) spins the robot CLOCKWISE (CW) viewed from above "
@@ -149,6 +161,7 @@ async def _run_live_session_async(
     max_steering: float = DEFAULT_LIVE_MAX_STEERING,
     thinking_level: str = "minimal",
     enable_guard: bool = True,
+    calibrate: bool = True,
     marker_color: MarkerColor = "yellow",
     client_factory: Callable[[str], Any] | None = None,
     frame_provider: Callable[[], bytes] | None = None,
@@ -191,19 +204,6 @@ async def _run_live_session_async(
             local_cam.start()
             frame_provider = lambda: local_cam.get_latest_jpeg(wait_fresh=False)
 
-    tools = build_live_tool_declarations(types)
-    live_config = types.LiveConnectConfig(
-        response_modalities=["AUDIO"],
-        system_instruction=build_live_system_instruction(goal),
-        tools=tools,
-        thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
-        output_audio_transcription=types.AudioTranscriptionConfig(),
-        proactivity=types.ProactivityConfig(proactive_video=True),
-        context_window_compression=types.ContextWindowCompressionConfig(
-            sliding_window=types.SlidingWindow()
-        ),
-    )
-
     active_tracker = tracker if tracker is not None else (ArenaTracker(marker_color) if enable_guard else None)
     active_guard = (
         guardrail
@@ -215,11 +215,43 @@ async def _run_live_session_async(
         )
     )
 
+    cal: StartupCalibration | None = None
+    if enable_guard and calibrate and active_tracker is not None:
+        cal = await asyncio.to_thread(
+            run_startup_calibration,
+            active_tracker,
+            frame_provider,
+            send_cmd,
+            cal_throttle=min(0.85, max_throttle),
+            cal_steering=min(0.85, max_steering),
+        )
+        active_guard.apply_calibration(cal)
+        if cal is not None:
+            print(
+                f"  [Guardrail Tuned] max_hold_s={active_guard.max_hold_s:.2f}s "
+                f"max_turn_s={active_guard.max_turn_s:.2f}s trim={active_guard.steering_trim:+.2f}\n",
+                flush=True,
+            )
+
+    tools = build_live_tool_declarations(types)
+    live_config = types.LiveConnectConfig(
+        response_modalities=["AUDIO"],
+        system_instruction=build_live_system_instruction(goal, calibration=cal),
+        tools=tools,
+        thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
+        output_audio_transcription=types.AudioTranscriptionConfig(),
+        proactivity=types.ProactivityConfig(proactive_video=True),
+        context_window_compression=types.ContextWindowCompressionConfig(
+            sliding_window=types.SlidingWindow()
+        ),
+    )
+
     done_event = asyncio.Event()
     stats: dict[str, Any] = {
         "frames_sent": 0,
         "tool_calls": 0,
         "guard_overrides": 0,
+        "calibrated": cal is not None,
         "completed": False,
         "summary": "",
     }
@@ -229,7 +261,8 @@ async def _run_live_session_async(
     print(
         f"=== pc-radio Gemini Live Pilot ({model} @ {video_fps:.1f} fps, thinking={thinking_level}, "
         f"guard={'ON' if enable_guard else 'OFF'}, "
-        f"caps=thr:{max_throttle:.2f}/str:{max_steering:.2f}/hold:{max_hold_s:.2f}s) ==="
+        f"caps=thr:{active_guard.max_throttle:.2f}/str:{active_guard.max_steering:.2f}/"
+        f"hold:{active_guard.max_hold_s:.2f}s/turn:{active_guard.max_turn_s:.2f}s) ==="
     )
     print(f"Goal: {goal}")
     print("Type live instructions + Enter anytime (e.g. 'tighter circle', 'stop'), or Ctrl-C to abort.\n")
@@ -258,7 +291,8 @@ async def _run_live_session_async(
                                 if fc.name == "set_drive":
                                     raw_thr = max(-1.0, min(1.0, float(args.get("throttle", 0.0))))
                                     raw_ste = max(-1.0, min(1.0, float(args.get("steering", 0.0))))
-                                    raw_hold = max(0.10, min(max_hold_s, float(args.get("hold_seconds", 0.22))))
+                                    eff_max_hold = active_guard.max_hold_s if enable_guard else max_hold_s
+                                    raw_hold = max(0.10, min(eff_max_hold, float(args.get("hold_seconds", 0.22))))
                                     note = str(args.get("note", ""))
 
                                     if enable_guard:
@@ -302,6 +336,14 @@ async def _run_live_session_async(
                                         "executed_steering": ste,
                                         "executed_hold_s": hold,
                                     }
+                                    cur_obs = active_guard.last_obs
+                                    if cur_obs is not None and cur_obs.robot_detected:
+                                        cur_hdg = active_guard.effective_heading(cur_obs)
+                                        resp_body["robot_pos"] = [cur_obs.robot_x, cur_obs.robot_y]
+                                        resp_body["heading_deg"] = cur_hdg
+                                        resp_body["heading_compass"] = compass_label(cur_hdg)
+                                        if cur_obs.obstacle_distance is not None:
+                                            resp_body["obstacle_distance"] = round(cur_obs.obstacle_distance, 3)
                                     if guarded is not None and guarded.overridden:
                                         resp_body["guardrail_reason"] = guarded.reason
                                     if thinking_level == "minimal" and not (guarded is not None and guarded.overridden):
@@ -449,7 +491,7 @@ async def _run_live_session_async(
                         video=types.Blob(data=jpeg, mime_type="image/jpeg")
                     )
                     stats["frames_sent"] += 1
-                    await _check_frame_guard(jpeg, send_telemetry=(stats["frames_sent"] % 5 == 0))
+                    await _check_frame_guard(jpeg, send_telemetry=(stats["frames_sent"] % 2 == 0))
                     # Gentle nudge if no tool call for >3.5s so live steering stays responsive
                     if (time.monotonic() - last_tool_time[0]) > 3.5:
                         last_tool_time[0] = time.monotonic()
@@ -521,6 +563,7 @@ def run_live_ai_driver(
     max_steering: float = DEFAULT_LIVE_MAX_STEERING,
     thinking_level: str = "minimal",
     enable_guard: bool = True,
+    calibrate: bool = True,
     marker_color: MarkerColor = "yellow",
     client_factory: Callable[[str], Any] | None = None,
     frame_provider: Callable[[], bytes] | None = None,
@@ -543,6 +586,7 @@ def run_live_ai_driver(
                 max_steering=max_steering,
                 thinking_level=thinking_level,
                 enable_guard=enable_guard,
+                calibrate=calibrate,
                 marker_color=marker_color,
                 client_factory=client_factory,
                 frame_provider=frame_provider,

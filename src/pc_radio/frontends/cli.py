@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import sys
 import time
@@ -33,7 +34,12 @@ from pc_radio.frontends.live_driver import (
     run_live_ai_driver,
 )
 from pc_radio.frontends.teleop import run_ssh_teleop
-from pc_radio.frontends.vision_guard import ArenaTracker, MarkerColor, compass_label
+from pc_radio.frontends.vision_guard import (
+    ArenaTracker,
+    MarkerColor,
+    compass_label,
+    run_startup_calibration,
+)
 
 
 def _cmd_show_config(config_path: Path | None) -> int:
@@ -279,6 +285,47 @@ def _cmd_track_check(
     return 0
 
 
+def _cmd_calibrate(
+    socket_path: Path,
+    marker_color: MarkerColor,
+    throttle: float,
+    steering: float,
+) -> int:
+    """Run standalone 3-pulse closed-loop floor/battery calibration via running daemon."""
+    status = send_daemon_command({"cmd": "status"}, socket_path=socket_path)
+    if not status.get("ok"):
+        print(json.dumps(status))
+        return 1
+    if status.get("state") != "ARMED":
+        arm_resp = send_daemon_command({"cmd": "arm"}, socket_path=socket_path)
+        if not arm_resp.get("ok"):
+            print(json.dumps(arm_resp))
+            return 1
+
+    def _snap_bytes() -> bytes:
+        resp = send_daemon_command(
+            {"cmd": "snap", "wait_fresh": True, "include_base64": True},
+            socket_path=socket_path,
+            timeout_s=5.0,
+        )
+        if not resp.get("ok") or "jpeg_b64" not in resp:
+            raise RuntimeError(f"Daemon snap failed: {resp.get('error', 'unknown')}")
+        return base64.b64decode(resp["jpeg_b64"])
+
+    cal = run_startup_calibration(
+        ArenaTracker(marker_color=marker_color),
+        _snap_bytes,
+        lambda payload: send_daemon_command(payload, socket_path=socket_path, timeout_s=10.0),
+        cal_throttle=throttle,
+        cal_steering=steering,
+        verbose=True,
+    )
+    if cal is None:
+        return 1
+    print(cal.format_for_prompt())
+    return 0
+
+
 def _cmd_daemon_rpc(
     payload: dict[str, object],
     socket_path: Path,
@@ -359,7 +406,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_daemon.add_argument("--max-move-s", type=float, default=1.5)
     p_daemon.add_argument("--max-weapon-s", type=float, default=1.5)
-    p_daemon.add_argument("--settle-s", type=float, default=0.35)
+    p_daemon.add_argument("--settle-s", type=float, default=0.45)
 
     p_move = sub.add_parser(
         "move",
@@ -413,6 +460,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Front tape marker color (default: yellow)",
     )
 
+    p_cal = sub.add_parser(
+        "calibrate",
+        help="Run standalone 3-pulse floor/battery calibration (CW turn, CCW turn, safe straight step)",
+    )
+    p_cal.add_argument(
+        "--marker-color",
+        choices=("yellow", "orange", "green", "none"),
+        default="yellow",
+    )
+    p_cal.add_argument("--throttle", type=float, default=0.85)
+    p_cal.add_argument("--steering", type=float, default=0.85)
+
     p_ai = sub.add_parser(
         "ai-drive",
         help="Tier 2: Fast direct Gemini Interactions API vision loop with closed-loop error guardrails",
@@ -462,6 +521,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-guard",
         action="store_true",
         help="Disable visual tracker error detection & frame-edge guardrails (keeps speed clamps)",
+    )
+    p_ai.add_argument(
+        "--no-calibrate",
+        action="store_true",
+        help="Skip the 3-pulse startup self-calibration step",
     )
     p_ai.add_argument(
         "--continuous",
@@ -514,6 +578,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-guard",
         action="store_true",
         help="Disable visual tracker error detection & frame-edge guardrails (keeps speed clamps)",
+    )
+    p_live.add_argument(
+        "--no-calibrate",
+        action="store_true",
+        help="Skip the 3-pulse startup self-calibration step",
     )
     p_live.add_argument(
         "--thinking",
@@ -612,6 +681,13 @@ def main(argv: list[str] | None = None) -> int:
             image_path=args.image,
             marker_color=args.marker_color,
         )
+    if args.command == "calibrate":
+        return _cmd_calibrate(
+            socket_path=args.socket,
+            marker_color=args.marker_color,
+            throttle=args.throttle,
+            steering=args.steering,
+        )
     if args.command == "ai-drive":
         cfg = load_robot_config(args.config)
         run_fast_ai_driver(
@@ -626,6 +702,7 @@ def main(argv: list[str] | None = None) -> int:
             max_throttle=args.max_throttle,
             max_steering=args.max_steering,
             enable_guard=not args.no_guard,
+            calibrate=not args.no_calibrate,
             marker_color=args.marker_color,
         )
         return 0
@@ -643,6 +720,7 @@ def main(argv: list[str] | None = None) -> int:
             max_steering=args.max_steering,
             thinking_level=args.thinking,
             enable_guard=not args.no_guard,
+            calibrate=not args.no_calibrate,
             marker_color=args.marker_color,
         )
         return 0

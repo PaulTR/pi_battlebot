@@ -235,13 +235,15 @@ pc-radio daemon --arm-drive --max-move-s 1.5
 
 Activate `.venv` in a second SSH terminal (`source ~/pc-radio/.venv/bin/activate`).
 
-*(Recommended)* Place a strip of **bright yellow tape** across the robot's front wedge and run a 1-second check to confirm the local error-correction tracker locks onto your robot's position, heading, and the blue obstacle:
+*(Recommended)* Place a strip of **bright yellow tape** across the robot's front wedge and run a 1-second check to confirm the local error-correction tracker locks onto your robot's position, heading, and the blue obstacle (and optionally test the 3-pulse floor/battery calibration standalone):
 ```bash
 pc-radio track-check
+pc-radio calibrate   # optional standalone 3-pulse CW/CCW/straight speed check
 ```
 
-Both `ai-drive` and `live-drive` include a built-in **closed-loop visual guardrail** (`--marker-color yellow`, disable with `--no-guard`) that:
-* Clamps single-move duration (`0.28 s` forward / `0.18 s` spot-turn) while keeping **firm carpet breakaway torque** (`0.85` throttle / `0.90` steering) so turns never stall on carpet and never whip off-camera.
+Both `ai-drive` and `live-drive` automatically run a **3-pulse startup self-calibration** (skip with `--no-calibrate`) plus the **closed-loop visual guardrail** (`--marker-color yellow`, disable with `--no-guard`) that:
+* Measures real **CW deg/s**, **CCW deg/s**, **straight travel speed**, and **straight-line pull** on your current carpet & battery, injects the measured durations directly into Gemini, and auto-tunes `max_turn_s`, `max_hold_s`, and `steering_trim`.
+* Clamps single-move duration (`0.28 s` forward / `0.18 s` spot-turn before auto-tuning) while keeping **firm carpet breakaway torque** (`0.85` throttle / `0.90` steering) so turns never stall on carpet and never whip off-camera.
 * Detects **overspun turns / jumps** (`OVERSHOT_TURN` / `OVERSHOT_DISTANCE` → auto-shortens pulse duration instead of starving torque), **straight-line veer/drift** (`VEER_DRIFT` → learns bounded auto steering trim), **carpet stalls** (`STALLED`), and **wrong turn sign**.
 * Enforces a **frame-edge geofence** (`EDGE_GUARD`) and **obstacle avoidance** (`OBSTACLE_GUARD`) that automatically stops, reverses, or turns back toward the center—and halts immediately if the robot leaves camera view (`TARGET_LOST`).
 

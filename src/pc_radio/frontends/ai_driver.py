@@ -19,6 +19,7 @@ from pc_radio.frontends.vision_guard import (
     DriveGuardrail,
     MarkerColor,
     compass_label,
+    run_startup_calibration,
 )
 
 DEFAULT_AI_MODEL = "gemini-helium"
@@ -186,6 +187,7 @@ def run_fast_ai_driver(
     max_throttle: float = DEFAULT_AI_MAX_THROTTLE,
     max_steering: float = DEFAULT_AI_MAX_STEERING,
     enable_guard: bool = True,
+    calibrate: bool = True,
     marker_color: MarkerColor = "yellow",
     client_factory: Callable[[str], Any] | None = None,
     frame_provider: Callable[[], bytes] | None = None,
@@ -244,12 +246,28 @@ def run_fast_ai_driver(
     print(
         f"=== pc-radio Fast AI Driver ({model}, thinking={effective_thinking}, "
         f"continuous={continuous}, guard={'ON' if enable_guard else 'OFF'}, "
-        f"caps=thr:{max_throttle:.2f}/str:{max_steering:.2f}/dur:{max_hold_s:.2f}s) ==="
+        f"calibrate={'ON' if (enable_guard and calibrate) else 'OFF'}) ==="
     )
     print(f"Goal: {goal}")
     print("Press Ctrl-C (or flip FS-i6 SwD UP) anytime to stop immediately.\n")
 
     try:
+        if enable_guard and calibrate and active_tracker is not None:
+            cal = run_startup_calibration(
+                active_tracker,
+                frame_provider,
+                send_cmd,
+                cal_throttle=min(0.85, max_throttle),
+                cal_steering=min(0.85, max_steering),
+            )
+            active_guard.apply_calibration(cal)
+            if cal is not None:
+                print(
+                    f"  [Guardrail Tuned] max_hold_s={active_guard.max_hold_s:.2f}s "
+                    f"max_turn_s={active_guard.max_turn_s:.2f}s trim={active_guard.steering_trim:+.2f}\n",
+                    flush=True,
+                )
+
         for step_idx in range(1, max_steps + 1):
             t0 = time.monotonic()
             jpeg = frame_provider()
@@ -303,7 +321,8 @@ def run_fast_ai_driver(
                 },
             )
             raw_text = interaction.output_text or ""
-            decision = DriveDecision.from_json_text(raw_text, max_duration_s=max_hold_s)
+            eff_max_dur = active_guard.max_hold_s if enable_guard else max_hold_s
+            decision = DriveDecision.from_json_text(raw_text, max_duration_s=eff_max_dur)
             decisions.append(decision)
             latency_ms = (time.monotonic() - t0) * 1000.0
 

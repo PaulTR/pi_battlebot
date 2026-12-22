@@ -11,13 +11,16 @@ import pytest
 
 from pc_radio.core.config import default_malenki_hv_config
 from pc_radio.frontends.ai_driver import run_fast_ai_driver
+from pc_radio.frontends.live_driver import run_live_ai_driver
 from pc_radio.frontends.vision_guard import (
     TRACK_H,
     TRACK_W,
     ArenaObservation,
     ArenaTracker,
     DriveGuardrail,
+    StartupCalibration,
     compass_label,
+    run_startup_calibration,
     wrap_angle_deg,
 )
 
@@ -80,6 +83,33 @@ def test_arena_tracker_localizes_robot_heading_and_blue_obstacle() -> None:
     assert compass_label(90.0) == "DOWN"
     assert compass_label(-90.0) == "UP"
     assert compass_label(180.0) == "LEFT"
+
+
+def test_robot_behind_hexapod_does_not_hijack_hexapod_servos_for_heading() -> None:
+    """Regression: robot at (0.57, 0.13) facing RIGHT above hexapod at (0.58, 0.38) must keep RIGHT heading."""
+    tracker = ArenaTracker(marker_color="yellow")
+    # Render robot above hexapod facing RIGHT (0°), with extra dark servos inside hexapod!
+    rgb = bytearray(_render_synthetic_arena(robot_pos=(0.57, 0.13), heading_deg=0.0, obstacle_pos=(0.58, 0.36)))
+    w, h = TRACK_W, TRACK_H
+    # Paint dark black servo housing on the top edge of the blue hexapod (y ~ 0.28)
+    for y in range(int(0.24 * h), int(0.32 * h)):
+        for x in range(int(0.50 * w), int(0.66 * w)):
+            i = (y * w + x) * 3
+            rgb[i : i + 3] = bytes((18, 18, 20))
+
+    obs = tracker.observe_rgb(bytes(rgb))
+    assert obs.robot_detected is True
+    assert obs.marker_detected is True
+    assert obs.robot_y is not None and obs.robot_y < 0.20  # Must stay on robot (0.13), NOT hexapod (0.28)!
+    assert obs.heading_deg is not None
+    assert abs(wrap_angle_deg(obs.heading_deg - 0.0)) < 25.0  # Must stay ~RIGHT, NOT fake -90° UP!
+
+    # Also verify steering invalidates stale inferred heading when marker temporarily disappears
+    guard = DriveGuardrail()
+    guard.observe(obs)
+    cmd = guard.filter_command(throttle=0.0, steering=-0.85, duration_s=0.16)
+    guard.record_executed(cmd)
+    assert guard.inferred_heading_deg is None
 
 
 def test_edge_guard_intercepts_outward_drive_and_turns_toward_center() -> None:
@@ -296,6 +326,7 @@ def test_ai_driver_end_to_end_guardrail_overrides_runaway_edge_command(
         config=cfg,
         max_steps=4,
         continuous=False,
+        calibrate=False,
         client_factory=lambda _k: _FakeClient(),
         frame_provider=lambda: b"\xff\xd8FAKE\xff\xd9",
         command_sender=_fake_send,
@@ -311,3 +342,229 @@ def test_ai_driver_end_to_end_guardrail_overrides_runaway_edge_command(
     assert len(moves) == 1
     assert moves[0]["throttle"] < 0.0
     assert moves[0]["seconds"] <= 0.30
+
+
+def test_startup_calibration_measures_turns_straight_drift_and_tunes_guardrail() -> None:
+    # Sequence of synthetic observations before/after:
+    # 0) initial: (0.45, 0.72), hdg=0° (RIGHT)
+    # 1) after CW 0.16s -> stalled (+3°), triggers automatic 0.22s retry!
+    # 2) after CW 0.22s -> rotated +66° CW (hdg=+66°)
+    # 3) after CCW 0.22s -> rotated -60° CCW (hdg=+6°)
+    # 4) after straight forward 0.20s -> moved 0.14 right with +18° CW drift (hdg=+24°)
+    obs_seq = iter(
+        [
+            ArenaObservation(
+                robot_detected=True,
+                robot_x=0.45,
+                robot_y=0.72,
+                marker_detected=True,
+                heading_deg=0.0,
+                obstacle_detected=True,
+                obstacle_x=0.55,
+                obstacle_y=0.35,
+                obstacle_radius=0.14,
+            ),
+            ArenaObservation(
+                robot_detected=True,
+                robot_x=0.45,
+                robot_y=0.72,
+                marker_detected=True,
+                heading_deg=3.0,
+                obstacle_detected=True,
+                obstacle_x=0.55,
+                obstacle_y=0.35,
+                obstacle_radius=0.14,
+            ),
+            ArenaObservation(
+                robot_detected=True,
+                robot_x=0.45,
+                robot_y=0.72,
+                marker_detected=True,
+                heading_deg=69.0,
+                obstacle_detected=True,
+                obstacle_x=0.55,
+                obstacle_y=0.35,
+                obstacle_radius=0.14,
+            ),
+            ArenaObservation(
+                robot_detected=True,
+                robot_x=0.45,
+                robot_y=0.72,
+                marker_detected=True,
+                heading_deg=9.0,
+                obstacle_detected=True,
+                obstacle_x=0.55,
+                obstacle_y=0.35,
+                obstacle_radius=0.14,
+            ),
+            ArenaObservation(
+                robot_detected=True,
+                robot_x=0.59,
+                robot_y=0.72,
+                marker_detected=True,
+                heading_deg=27.0,
+                obstacle_detected=True,
+                obstacle_x=0.55,
+                obstacle_y=0.35,
+                obstacle_radius=0.14,
+            ),
+        ]
+    )
+
+    class _SeqTracker(ArenaTracker):
+        def observe_jpeg(self, _jpeg: bytes) -> ArenaObservation:
+            return next(obs_seq)
+
+    moves: list[dict[str, Any]] = []
+
+    def _send(payload: dict[str, Any]) -> dict[str, Any]:
+        moves.append(payload)
+        return {"ok": True}
+
+    cal = run_startup_calibration(
+        _SeqTracker(),
+        lambda: b"\xff\xd8CAL\xff\xd9",
+        _send,
+        verbose=False,
+    )
+    assert isinstance(cal, StartupCalibration)
+    assert cal.pulses_run == 4  # 0.16s CW stall + 0.22s CW retry + 0.22s CCW + 0.20s forward
+    assert cal.cw_deg_per_s == pytest.approx(300.0, abs=2.0)
+    assert cal.ccw_deg_per_s == pytest.approx(272.7, abs=2.0)
+    assert cal.drive_dist_per_s == pytest.approx(0.70, abs=0.05)
+    assert cal.straight_drift_deg == pytest.approx(18.0, abs=0.5)
+    assert cal.steering_sign_inverted is False
+    assert "STARTUP CALIBRATION" in cal.format_for_prompt()
+
+    guard = DriveGuardrail()
+    guard.apply_calibration(cal)
+    assert guard.calibration is cal
+    assert guard.steering_trim < 0.0  # Pre-seeded CCW trim to counteract +18° CW straight drift!
+    assert 0.15 <= guard.max_turn_s <= 0.30
+    assert 0.20 <= guard.max_hold_s <= 0.36
+
+
+def test_startup_calibration_reverses_when_facing_edge() -> None:
+    obs_seq = iter(
+        [
+            # Facing straight into the right edge (x=0.86, heading=0°)
+            ArenaObservation(robot_detected=True, robot_x=0.86, robot_y=0.55, heading_deg=0.0),
+            ArenaObservation(robot_detected=True, robot_x=0.86, robot_y=0.55, heading_deg=45.0),
+            ArenaObservation(robot_detected=True, robot_x=0.86, robot_y=0.55, heading_deg=0.0),
+            ArenaObservation(robot_detected=True, robot_x=0.72, robot_y=0.55, heading_deg=0.0),
+        ]
+    )
+
+    class _EdgeTracker(ArenaTracker):
+        def observe_jpeg(self, _jpeg: bytes) -> ArenaObservation:
+            return next(obs_seq)
+
+    moves: list[dict[str, Any]] = []
+    cal = run_startup_calibration(
+        _EdgeTracker(),
+        lambda: b"\xff\xd8CAL\xff\xd9",
+        lambda p: (moves.append(p) or {"ok": True}),
+        verbose=False,
+    )
+    assert cal is not None
+    # Pulse 3 must choose REVERSE (-0.85) away from the right edge rather than driving off-camera!
+    assert moves[-1]["throttle"] < 0.0
+
+
+def test_live_driver_injects_startup_calibration_into_system_instruction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-test-key")
+    cfg = default_malenki_hv_config()
+
+    class _StubObj:
+        def __init__(self, **kwargs: Any) -> None:
+            self.__dict__.update(kwargs)
+
+    fake_types = SimpleNamespace(
+        FunctionDeclaration=_StubObj,
+        Tool=_StubObj,
+        LiveConnectConfig=_StubObj,
+        ThinkingConfig=_StubObj,
+        AudioTranscriptionConfig=_StubObj,
+        ProactivityConfig=_StubObj,
+        ContextWindowCompressionConfig=_StubObj,
+        SlidingWindow=_StubObj,
+        Blob=_StubObj,
+        FunctionResponse=_StubObj,
+    )
+
+    obs_seq = [
+        ArenaObservation(robot_detected=True, robot_x=0.45, robot_y=0.72, heading_deg=0.0),
+        ArenaObservation(robot_detected=True, robot_x=0.45, robot_y=0.72, heading_deg=50.0),
+        ArenaObservation(robot_detected=True, robot_x=0.45, robot_y=0.72, heading_deg=0.0),
+        ArenaObservation(robot_detected=True, robot_x=0.58, robot_y=0.72, heading_deg=0.0),
+    ]
+    idx = [0]
+
+    class _CalTracker(ArenaTracker):
+        def observe_jpeg(self, _jpeg: bytes) -> ArenaObservation:
+            i = min(idx[0], len(obs_seq) - 1)
+            idx[0] += 1
+            return obs_seq[i]
+
+    captured_config: list[Any] = []
+
+    class _FakeSession:
+        async def __aenter__(self) -> _FakeSession:
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+        async def send_realtime_input(self, **_kwargs: Any) -> None:
+            return None
+
+        async def send_tool_response(self, *, function_responses: list[Any]) -> None:
+            return None
+
+        async def receive(self) -> Any:
+            yield SimpleNamespace(
+                go_away=None,
+                server_content=None,
+                tool_call=SimpleNamespace(
+                    function_calls=[
+                        SimpleNamespace(
+                            id="fc-1",
+                            name="task_complete",
+                            args={"summary": "Calibrated live test done"},
+                        )
+                    ]
+                ),
+            )
+
+    class _FakeLive:
+        def connect(self, *, model: str, config: Any) -> _FakeSession:
+            captured_config.append(config)
+            return _FakeSession()
+
+    class _FakeClient:
+        aio = SimpleNamespace(live=_FakeLive())
+
+    import sys
+
+    fake_genai_pkg = SimpleNamespace(Client=lambda **_kw: _FakeClient(), types=fake_types)
+    monkeypatch.setitem(sys.modules, "google", SimpleNamespace(genai=fake_genai_pkg))
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai_pkg)
+    monkeypatch.setitem(sys.modules, "google.genai.types", fake_types)
+
+    stats = run_live_ai_driver(
+        goal="Orbit hexapod",
+        config=cfg,
+        max_duration_s=5.0,
+        calibrate=True,
+        client_factory=lambda _k: _FakeClient(),
+        frame_provider=lambda: b"\xff\xd8LIVE\xff\xd9",
+        command_sender=lambda p: {"ok": True, "state": "ARMED", "camera_ready": True},
+        tracker=_CalTracker(),
+    )
+    assert stats["calibrated"] is True
+    assert stats["completed"] is True
+    assert "STARTUP CALIBRATION" in captured_config[0].system_instruction
+    assert "Turn CW" in captured_config[0].system_instruction
+
