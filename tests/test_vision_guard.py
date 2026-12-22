@@ -250,6 +250,26 @@ def test_off_frame_backtrack_then_target_lost_stops_safely() -> None:
     assert ai_bt.overridden is False
     assert ai_bt.throttle == pytest.approx(-0.80)
 
+    # Also verify telemetry includes explicit CW/CCW orbit guidance angles when obstacle is visible!
+    guard_orbit = DriveGuardrail()
+    guard_orbit.observe(
+        ArenaObservation(
+            robot_detected=True,
+            robot_x=0.50,
+            robot_y=0.72,
+            marker_detected=True,
+            heading_deg=0.0,
+            obstacle_detected=True,
+            obstacle_x=0.50,
+            obstacle_y=0.38,
+            obstacle_radius=0.14,
+        )
+    )
+    telem = guard_orbit.format_telemetry_for_prompt()
+    assert "Orbit guidance:" in telem
+    assert "CCW circle around obstacle aim RIGHT (+0°" in telem
+    assert "CW circle aim LEFT (+180°" in telem
+
     # After 3 failed backtrack frames (lost_frames == max_lost_frames == 4) -> TARGET_LOST stops safely!
     guard.observe(ArenaObservation(robot_detected=False))
     guard.observe(ArenaObservation(robot_detected=False))

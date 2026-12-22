@@ -973,28 +973,44 @@ class DriveGuardrail:
         return self.last_report
 
     def suggest_backtrack_move(self) -> GuardedCommand:
-        """Compute an inverse move from recent visible history to return an off-frame robot to view."""
-        # Prefer inverting the most recent translational move if the latest move was a tiny spot-turn
-        # right before leaving frame, otherwise invert the last visible move directly.
+        """Compute a safe move to return an off-frame robot to view.
+
+        If the robot drove straight out of view, invert that translational move (e.g. reverse).
+        If the robot already executed spot-turn(s) right before leaving view (e.g. turning back
+        toward center at an edge), do NOT invert a stale pre-turn forward move (which would drive
+        backwards further off-camera after a 180° turn!) — instead undo the last turn or nudge gently.
+        """
         src: ExecutedMove | None = None
+        turned_recently = False
         if self.visible_move_history:
-            idx = max(0, len(self.visible_move_history) - self.lost_frames)
-            src = self.visible_move_history[idx]
-            if abs(src.throttle) < 0.2:
-                # Look back for a recent forward/reverse move to undo if robot slid past edge
-                for prev_m in reversed(self.visible_move_history):
-                    if abs(prev_m.throttle) >= 0.35:
-                        src = prev_m
-                        break
+            last_m = self.visible_move_history[-1]
+            # Check if recent moves were primarily spot-turns (changing heading since last translation)
+            if abs(last_m.throttle) < 0.20 and abs(last_m.steering) >= 0.40:
+                turned_recently = True
+                src = last_m
+            else:
+                idx = max(0, len(self.visible_move_history) - self.lost_frames)
+                src = self.visible_move_history[idx]
+
+        if turned_recently:
+            # Robot spun near the edge (likely now facing back toward center!); a short gentle
+            # forward pull is safer than reversing blindly into the wall after a 180° turn.
+            return GuardedCommand(
+                throttle=round(min(0.75, self.max_throttle), 3),
+                steering=0.0,
+                duration_s=min(0.16, self.max_hold_s),
+                overridden=True,
+                reason="OFF_FRAME_BACKTRACK: turned near edge; gentle forward nudge back into frame",
+                flags=("OFF_FRAME_BACKTRACK",),
+            )
 
         if src is not None:
             inv_thr = round(max(-self.max_throttle, min(self.max_throttle, -src.throttle)), 3)
             inv_ste = round(max(-self.max_steering, min(self.max_steering, -src.steering)), 3)
             dur = round(max(0.14, min(self.max_hold_s, src.duration_s)), 3)
-            # If last move had almost zero throttle, bias a gentle reverse to pull back into view
             if abs(inv_thr) < 0.1 and abs(inv_ste) < 0.1:
                 inv_thr = round(-min(0.80, self.max_throttle), 3)
-                dur = min(0.20, self.max_hold_s)
+                dur = min(0.18, self.max_hold_s)
             return GuardedCommand(
                 throttle=inv_thr,
                 steering=inv_ste,
@@ -1010,7 +1026,7 @@ class DriveGuardrail:
         return GuardedCommand(
             throttle=round(-min(0.80, self.max_throttle), 3),
             steering=0.0,
-            duration_s=min(0.20, self.max_hold_s),
+            duration_s=min(0.18, self.max_hold_s),
             overridden=True,
             reason="OFF_FRAME_BACKTRACK: reversing briefly to return into camera frame",
             flags=("OFF_FRAME_BACKTRACK",),
@@ -1252,6 +1268,36 @@ class DriveGuardrail:
                 f"  - Blue obstacle pos=({obs.obstacle_x:.2f}, {obs.obstacle_y:.2f}) "
                 f"radius={obs.obstacle_radius:.2f} dist={dist_s}"
             )
+            if (
+                obs.robot_detected
+                and obs.robot_x is not None
+                and obs.robot_y is not None
+            ):
+                bearing_obs = math.degrees(
+                    math.atan2(obs.obstacle_y - obs.robot_y, obs.obstacle_x - obs.robot_x)
+                )
+                hdg = self.effective_heading(obs)
+                if hdg is not None:
+                    # Signed turn to face obstacle, plus exact CCW and CW orbit tangent bearings!
+                    d_obs = wrap_angle_deg(bearing_obs - hdg)
+                    obs_turn_dir = "CW (+)" if d_obs >= 0 else "CCW (-)"
+                    # Orbiting CCW around obstacle keeps obstacle 90° to robot's LEFT -> tangent = bearing_obs + 90°
+                    ccw_tan = wrap_angle_deg(bearing_obs + 90.0)
+                    d_ccw_tan = wrap_angle_deg(ccw_tan - hdg)
+                    ccw_turn_dir = "CW (+)" if d_ccw_tan >= 0 else "CCW (-)"
+                    # Orbiting CW around obstacle keeps obstacle 90° to robot's RIGHT -> tangent = bearing_obs - 90°
+                    cw_tan = wrap_angle_deg(bearing_obs - 90.0)
+                    d_cw_tan = wrap_angle_deg(cw_tan - hdg)
+                    cw_turn_dir = "CW (+)" if d_cw_tan >= 0 else "CCW (-)"
+                    lines.append(
+                        f"  - Relative angles (0°=RIGHT, +90°=DOWN, -90°=UP): "
+                        f"obstacle is {compass_label(bearing_obs)} ({bearing_obs:+.0f}°, turn {obs_turn_dir} {abs(d_obs):.0f}° to face it)."
+                    )
+                    lines.append(
+                        f"  - Orbit guidance: "
+                        f"for CCW circle around obstacle aim {compass_label(ccw_tan)} ({ccw_tan:+.0f}°, turn {ccw_turn_dir} {abs(d_ccw_tan):.0f}°); "
+                        f"for CW circle aim {compass_label(cw_tan)} ({cw_tan:+.0f}°, turn {cw_turn_dir} {abs(d_cw_tan):.0f}°)."
+                    )
 
         rep = self.last_report
         if self.last_cmd is not None and rep.distance is not None:

@@ -119,9 +119,13 @@ def build_live_system_instruction(
         "- NEVER equate steering sign with screen-left/screen-right! First identify the robot's FRONT "
         "(sloped wedge / colored front tape marker, or direction of positive-throttle motion), then "
         "choose CLOCKWISE (+) or COUNTER-CLOCKWISE (-) to rotate its nose toward the desired path.\n"
-        "- CARPET TORQUE PHYSICS (BENCH-MEASURED): weak steering (±0.40..±0.55) STALLS on carpet! "
-        "Use FIRM torque with SHORT pulses: spot-turn `throttle=0, steering=±0.85, hold_seconds=0.12..0.16` "
-        "(~45-75 deg), forward step `throttle=0.80, steering=0.0, hold_seconds=0.16..0.22`.\n"
+        "- CARPET TORQUE PHYSICS (BENCH-MEASURED): weak steering (±0.40..±0.55) STALLS on carpet, "
+        "and mixing forward throttle with steering (e.g. thr=0.75, str=0.35) whips wildly! "
+        "ALWAYS use crisp, SEPARATE calibrated moves matching STARTUP CALIBRATION above: "
+        "either a pure spot-turn (`throttle=0, steering=±0.85, hold_seconds=0.12..0.19`) to aim at "
+        "the Orbit Guidance tangent heading, OR a straight forward step (`throttle=0.80, steering=0.0, hold_seconds=0.14..0.18`).\n"
+        "- Follow the `Orbit guidance` line in [TELEMETRY] — pick ONE orbit direction (CCW or CW) and "
+        "stick with it until you complete the full 360° loop around the blue hexapod!\n"
         "- A local safety guardrail monitors the camera and may clamp/override commands near frame edges "
         "or obstacles; follow any [GUARDRAIL] or [TELEMETRY] messages immediately.\n"
         "DRIVING RULES:\n"
@@ -256,6 +260,7 @@ async def _run_live_session_async(
         "summary": "",
     }
     last_tool_time = [time.monotonic()]
+    target_lost_announced = [False]
     frame_interval = 1.0 / max(0.5, min(5.0, video_fps))
 
     print(
@@ -405,15 +410,18 @@ async def _run_live_session_async(
                 report = active_guard.observe(obs)
 
                 if "TARGET_LOST" in report.errors:
-                    await asyncio.to_thread(
-                        send_cmd,
-                        {"cmd": "set_drive", "throttle": 0.0, "steering": 0.0, "hold_s": 0.1},
-                    )
-                    print(f"[GUARDRAIL] TARGET_LOST: {report.advisory}", flush=True)
-                    await session.send_realtime_input(
-                        text="[GUARDRAIL] Robot left camera view — stopped immediately. Wait until visible."
-                    )
+                    if not target_lost_announced[0]:
+                        target_lost_announced[0] = True
+                        await asyncio.to_thread(
+                            send_cmd,
+                            {"cmd": "set_drive", "throttle": 0.0, "steering": 0.0, "hold_s": 0.1},
+                        )
+                        print(f"[GUARDRAIL] TARGET_LOST: {report.advisory}", flush=True)
+                        await session.send_realtime_input(
+                            text="[GUARDRAIL] Robot left camera view — stopped immediately. Wait until visible."
+                        )
                     return False
+                target_lost_announced[0] = False
 
                 # Proactive geofence / obstacle recovery if robot is currently moving into danger
                 if (
