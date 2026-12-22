@@ -716,14 +716,21 @@ class DriveGuardrail:
                 if heading is not None:
                     err_to_center = wrap_angle_deg(to_center_deg - heading)
                     pointing_inward = abs(err_to_center) <= 60.0
-                    if not pointing_inward:
+                    # If Gemini is already commanding a firm spot-turn in the exact right direction
+                    # back toward center, allow its turn directly instead of cutting it short!
+                    already_turning_inward = (
+                        abs(thr) < 0.15
+                        and abs(ste) >= 0.50
+                        and (ste * err_to_center) > 0
+                    )
+                    if not pointing_inward and not already_turning_inward:
                         self.edge_interventions += 1
                         if margin < self.hard_edge_margin and abs(err_to_center) > 125.0:
                             # Facing straight into the edge -> brief controlled reverse first!
                             return GuardedCommand(
                                 throttle=round(-min(0.80, self.max_throttle), 3),
                                 steering=0.0,
-                                duration_s=min(0.18, self.max_hold_s),
+                                duration_s=min(0.20, self.max_hold_s),
                                 overridden=True,
                                 reason=(
                                     f"EDGE_GUARD: at ({cur.robot_x:.2f},{cur.robot_y:.2f}) facing edge "
@@ -734,7 +741,7 @@ class DriveGuardrail:
                         # Rotate shortest way (CW if err_to_center > 0 else CCW) with firm breakaway torque!
                         turn_sign = 1.0 if err_to_center >= 0 else -1.0
                         turn_mag = min(0.85, self.max_steering)
-                        turn_dur = min(0.14, self.max_turn_s)
+                        turn_dur = min(0.18, self.max_turn_s)
                         direction = "CW" if turn_sign > 0 else "CCW"
                         return GuardedCommand(
                             throttle=0.0,
@@ -820,8 +827,13 @@ class DriveGuardrail:
             overridden=cmd.overridden,
         )
         self.last_cmd = executed
-        # Only push moves started while the robot was visible so backtrack unwinds the actual path out
-        if self.lost_frames == 0 and (abs(cmd.throttle) >= 0.15 or abs(cmd.steering) >= 0.15):
+        # Only push AI-initiated moves started while visible (never overridden recovery moves!)
+        # so backtrack always unwinds the real move that drove off-camera instead of undoing EDGE_GUARD.
+        if (
+            self.lost_frames == 0
+            and not cmd.overridden
+            and (abs(cmd.throttle) >= 0.15 or abs(cmd.steering) >= 0.15)
+        ):
             self.visible_move_history.append(executed)
             if len(self.visible_move_history) > 6:
                 del self.visible_move_history[:-6]

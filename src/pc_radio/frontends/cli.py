@@ -359,7 +359,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_daemon.add_argument("--max-move-s", type=float, default=1.5)
     p_daemon.add_argument("--max-weapon-s", type=float, default=1.5)
-    p_daemon.add_argument("--settle-s", type=float, default=0.12)
+    p_daemon.add_argument("--settle-s", type=float, default=0.35)
 
     p_move = sub.add_parser(
         "move",

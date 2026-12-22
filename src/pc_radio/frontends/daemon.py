@@ -41,7 +41,7 @@ class RadioDaemonServer:
         max_move_s: float = 1.5,
         max_sequence_s: float = 3.0,
         max_weapon_s: float = 1.5,
-        settle_s: float = 0.12,
+        settle_s: float = 0.35,
         enable_camera: bool = False,
         camera: PersistentCamera | None = None,
     ) -> None:
@@ -66,6 +66,7 @@ class RadioDaemonServer:
         self._hold_thread: threading.Thread | None = None
         self._started_at = 0.0
         self._move_count = 0
+        self._last_motion_end_s = 0.0
         self._camera_error: str | None = None
 
     @property
@@ -295,10 +296,16 @@ class RadioDaemonServer:
         wait_fresh = bool(req.get("wait_fresh", True))
         include_b64 = bool(req.get("include_base64", False))
         out_path = req.get("path")
+        # Flush 3 frames (~200 ms @ 15 fps) right after a recent robot move so any buffered V4L2
+        # frames captured before the robot finished stopping are discarded!
+        recently_moved = (time.monotonic() - self._last_motion_end_s) < 0.75
+        flush_frames = int(req.get("flush_frames", 3 if (wait_fresh and recently_moved) else 1))
         t0 = time.monotonic()
         try:
             if out_path:
-                snap = self._camera.save_snapshot(out_path, wait_fresh=wait_fresh)
+                snap = self._camera.save_snapshot(
+                    out_path, wait_fresh=wait_fresh, min_new_frames=flush_frames
+                )
                 resp: dict[str, Any] = {
                     "ok": True,
                     "path": str(snap.path),
@@ -310,7 +317,7 @@ class RadioDaemonServer:
                     resp["jpeg_b64"] = base64.b64encode(snap.path.read_bytes()).decode("ascii")
                 return resp
 
-            jpeg = self._camera.get_latest_jpeg(wait_fresh=wait_fresh)
+            jpeg = self._camera.get_latest_jpeg(wait_fresh=wait_fresh, min_new_frames=flush_frames)
             elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
             resp = {
                 "ok": True,
@@ -382,6 +389,7 @@ class RadioDaemonServer:
             self._move_count += 1
             if not aborted and self._settle_s > 0.0:
                 self._abort_action_event.wait(timeout=self._settle_s)
+            self._last_motion_end_s = time.monotonic()
 
         res = self._status_dict()
         res["executed"] = {
@@ -438,6 +446,7 @@ class RadioDaemonServer:
             self._move_count += completed
             if not aborted and self._settle_s > 0.0:
                 self._abort_action_event.wait(timeout=self._settle_s)
+            self._last_motion_end_s = time.monotonic()
 
         res = self._status_dict()
         res["executed"] = {

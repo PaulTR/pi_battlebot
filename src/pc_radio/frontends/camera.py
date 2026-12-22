@@ -115,6 +115,14 @@ class PersistentCamera:
             "-hide_banner",
             "-loglevel",
             "error",
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
+            "-probesize",
+            "32",
+            "-analyzeduration",
+            "0",
             "-f",
             "v4l2",
             "-input_format",
@@ -133,6 +141,8 @@ class PersistentCamera:
             "mjpeg",
             "-q:v",
             str(self._cfg.jpeg_quality),
+            "-flush_packets",
+            "1",
             "pipe:1",
         ]
         self._proc = subprocess.Popen(
@@ -191,14 +201,20 @@ class PersistentCamera:
         self,
         *,
         wait_fresh: bool = False,
+        min_new_frames: int = 1,
         timeout_s: float = 2.0,
     ) -> bytes:
-        """Return the latest JPEG bytes from RAM (~1 ms cached, ~70 ms if wait_fresh=True)."""
+        """Return the latest JPEG bytes from RAM.
+
+        When `wait_fresh=True`, waits for at least `min_new_frames` newly decoded frames to arrive
+        so any stale frames sitting in the kernel V4L2 ring buffer are flushed before returning.
+        """
         if not self.is_running:
             raise RuntimeError("PersistentCamera is not running.")
         deadline = time.monotonic() + timeout_s
+        steps = max(1, int(min_new_frames))
         with self._cond:
-            target_seq = self._frame_seq + 1 if wait_fresh else max(1, self._frame_seq)
+            target_seq = (self._frame_seq + steps) if wait_fresh else max(1, self._frame_seq)
             while self._frame_seq < target_seq or self._latest_jpeg is None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -215,11 +231,14 @@ class PersistentCamera:
         out_path: str | Path = DEFAULT_SNAP_PATH,
         *,
         wait_fresh: bool = True,
+        min_new_frames: int = 1,
         timeout_s: float = 2.0,
     ) -> SnapResult:
         """Write a fresh warm JPEG frame to disk atomically."""
         t0 = time.monotonic()
-        jpeg = self.get_latest_jpeg(wait_fresh=wait_fresh, timeout_s=timeout_s)
+        jpeg = self.get_latest_jpeg(
+            wait_fresh=wait_fresh, min_new_frames=min_new_frames, timeout_s=timeout_s
+        )
         target = Path(out_path)
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_suffix(target.suffix + ".tmp")

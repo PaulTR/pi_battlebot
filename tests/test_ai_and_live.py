@@ -51,11 +51,18 @@ class _FakeWarmCamera:
         self.stopped = False
         self.jpeg = b"\xff\xd8\xff\xe0WARMJPEG\xff\xd9"
 
-    def get_latest_jpeg(self, *, wait_fresh: bool = False, timeout_s: float = 2.0) -> bytes:
+    def get_latest_jpeg(
+        self, *, wait_fresh: bool = False, min_new_frames: int = 1, timeout_s: float = 2.0
+    ) -> bytes:
         return self.jpeg
 
     def save_snapshot(
-        self, out_path: str | Path, *, wait_fresh: bool = True, timeout_s: float = 2.0
+        self,
+        out_path: str | Path,
+        *,
+        wait_fresh: bool = True,
+        min_new_frames: int = 1,
+        timeout_s: float = 2.0,
     ) -> SnapResult:
         p = Path(out_path)
         p.write_bytes(self.jpeg)
