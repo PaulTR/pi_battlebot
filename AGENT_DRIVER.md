@@ -79,6 +79,10 @@ pc-radio stop
 ```
 
 ### Visual Driving Rules for `agy`
-1. **Prefer Smooth Curved Arcs Over Micro-Taps:** Combine `--throttle` (0.7–1.0) and `--steering` (±0.35 to ±0.85) for `0.45`–`0.90 s` arcs—or chain 2–3 segments with `pc-radio sequence`—so the robot glides smoothly instead of stuttering every 0.20 s.
-2. **Self-Calibrate on Turn 1:** Compare the baseline snap against one short forward arc (`--throttle 0.85 --steering 0.0 --seconds 0.30 --snap`) to verify heading and steering direction from the camera viewpoint.
+1. **Verified Top-Down Kinematics (Camera is NOT Mirrored):**
+   * `--steering` **`+`** (`+0.1` to `+1.0`) spins **CLOCKWISE (CW)** viewed from above (right turn from the robot's front wedge).
+   * `--steering` **`-`** (`-0.1` to `-1.0`) spins **COUNTER-CLOCKWISE (CCW)** viewed from above (left turn from the robot's front wedge).
+   * Always locate the robot's **front** (sloped wedge / colored front tape marker, or first forward displacement) before picking CW (`+`) vs. CCW (`-`)—never confuse steering sign with screen-left/screen-right!
+   * **Measured turn rate:** `--throttle 0.0 --steering 0.85 --seconds 0.35` spins **~180°** (~500°/s). Use **gentle steering** (`±0.20` to `±0.45`) with `--throttle 0.70–0.90` for smooth curved arcs, and short `0.12–0.20 s` pulses for small spot-turns so you don't overshoot.
+2. **Prefer Smooth Curved Arcs Over Micro-Taps:** Combine `--throttle` (0.7–0.9) and gentle `--steering` (±0.20 to ±0.45) for `0.40`–`0.80 s` arcs—or chain 2–3 segments with `pc-radio sequence`—so the robot glides smoothly instead of stuttering.
 3. **Always Inspect After Each Action:** Read `/tmp/battlebot_view.jpg` after every `move --snap` / `sequence --snap`, stay clear of walls/obstacles/frame edges, never touch the weapon, and finish with `pc-radio stop`.

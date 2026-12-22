@@ -28,7 +28,8 @@ def build_live_tool_declarations(types_mod: Any) -> list[Any]:
         description=(
             "Continuously steer and drive the robot right now. Updates take effect immediately "
             "and auto-stop after hold_seconds unless refreshed by another set_drive call. "
-            "Combine throttle and steering (e.g. throttle=0.8, steering=0.45) for smooth curves."
+            "Steering is top-down rotation: positive (+) = CLOCKWISE, negative (-) = COUNTER-CLOCKWISE. "
+            "Combine throttle (0.65-0.9) with gentle steering (±0.20 to ±0.45) for smooth curves."
         ),
         behavior="NON_BLOCKING",
         parameters={
@@ -36,11 +37,15 @@ def build_live_tool_declarations(types_mod: Any) -> list[Any]:
             "properties": {
                 "throttle": {
                     "type": "NUMBER",
-                    "description": "Forward (+1.0) to reverse (-1.0); 0.0 = no forward/back motion.",
+                    "description": "Forward (+1.0) to reverse (-1.0); 0.0 = spot turn / no forward-back motion.",
                 },
                 "steering": {
                     "type": "NUMBER",
-                    "description": "Turn right (+1.0) to left (-1.0); 0.0 = straight.",
+                    "description": (
+                        "Top-down rotation: +1.0 = CLOCKWISE (turns right from robot's front), "
+                        "-1.0 = COUNTER-CLOCKWISE (turns left from robot's front), 0.0 = straight. "
+                        "Note: ±0.85 for 0.35s spins ~180 deg, so use gentle ±0.20..±0.45 for smooth arcs."
+                    ),
                 },
                 "hold_seconds": {
                     "type": "NUMBER",
@@ -87,18 +92,27 @@ def build_live_tool_declarations(types_mod: Any) -> list[Any]:
 def build_live_system_instruction(goal: str) -> str:
     return (
         "You are a fast, real-time visual pilot driving a small combat robot on carpet using a live "
-        "overhead/stationary camera feed.\n"
+        "stationary, NON-MIRRORED overhead/angled camera feed.\n"
         f"MISSION GOAL: {goal}\n"
+        "VERIFIED KINEMATICS (CRITICAL):\n"
+        "- The camera is NOT mirrored.\n"
+        "- `steering > 0` (+0.1 to +1.0) spins the robot CLOCKWISE (CW) viewed from above "
+        "(turns right from the robot's own front).\n"
+        "- `steering < 0` (-0.1 to -1.0) spins the robot COUNTER-CLOCKWISE (CCW) viewed from above "
+        "(turns left from the robot's own front).\n"
+        "- NEVER equate steering sign with screen-left/screen-right! First identify the robot's FRONT "
+        "(sloped wedge / colored front tape marker, or direction of positive-throttle motion), then "
+        "choose CLOCKWISE (+) or COUNTER-CLOCKWISE (-) to rotate its nose toward the desired path.\n"
+        "- Turn rate is FAST: `throttle=0, steering=+0.85` for `0.35s` spins ~180 degrees (~500 deg/s). "
+        "To drive smooth curves without wildly over-spinning, pair `throttle` (0.65-0.90) with GENTLE "
+        "`steering` (±0.20 to ±0.45), and keep spot-turns brief (`hold_seconds=0.25-0.35`, `steering=±0.40..±0.60`).\n"
         "DRIVING RULES:\n"
         "1. Immediately start steering by calling `set_drive(throttle, steering, hold_seconds)`.\n"
-        "2. Watch the live video stream continuously and call `set_drive` every ~0.5-1.0 seconds to "
-        "keep the robot moving in smooth continuous arcs (carpet usually needs throttle 0.65-1.0 "
-        "and steering 0.5-0.95). Do NOT stop between moves unless avoiding an obstacle or done.\n"
-        "3. On your first nudge, watch which way the robot moves in the video and immediately adapt "
-        "steering sign if mirrored.\n"
-        "4. Keep clear of furniture, walls, and camera frame edges. Call `stop_robot` if unsure.\n"
-        "5. Keep spoken commentary ultra-brief (2-5 words) so tool calls stay snappy.\n"
-        "6. Call `task_complete` as soon as the mission goal is finished."
+        "2. Watch the live video stream continuously and refresh `set_drive` every ~0.5-0.9 seconds to "
+        "keep the robot moving in smooth continuous arcs without stopping between moves.\n"
+        "3. Keep clear of furniture, walls, obstacles, and camera frame edges. Call `stop_robot` if unsure.\n"
+        "4. Keep spoken commentary ultra-brief (2-5 words) so tool calls stay snappy.\n"
+        "5. Call `task_complete` as soon as the mission goal is finished."
     )
 
 

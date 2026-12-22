@@ -42,7 +42,12 @@ DRIVE_DECISION_SCHEMA: dict[str, Any] = {
         },
         "steering": {
             "type": "number",
-            "description": "Right (+1.0) to Left (-1.0), 0.0 = straight. Combine with throttle for smooth arcs.",
+            "description": (
+                "Top-down yaw rotation: +1.0 = CLOCKWISE (turns right from robot's front), "
+                "-1.0 = COUNTER-CLOCKWISE (turns left from robot's front), 0.0 = straight. "
+                "Bench calibration: throttle=0, steering=±0.85 for 0.35s spins ~180 deg; "
+                "use gentle ±0.20..±0.45 with throttle for smooth arcs."
+            ),
         },
         "duration_s": {
             "type": "number",
@@ -92,25 +97,35 @@ class DriveDecision:
 def build_driver_prompt(goal: str, history: list[str], continuous: bool) -> str:
     mode_note = (
         "CONTINUOUS PIPELINED MODE: the robot keeps executing your command for `duration_s` "
-        "(use 0.8-1.2s) while your next frame is processed, so favor smooth curved arcs "
-        "(e.g., throttle=0.8, steering=0.45) instead of stop-and-go taps."
+        "(use 0.5-1.0s) while your next frame is processed, so favor smooth curved arcs "
+        "(e.g., throttle=0.75, steering=±0.25..±0.40) instead of stop-and-go taps."
         if continuous
-        else "STEP MODE: the robot executes your command for `duration_s` (0.2-0.7s) and stops."
+        else "STEP MODE: the robot executes your command for `duration_s` (0.15-0.55s) and stops."
     )
     hist_block = "\n".join(f"  - {item}" for item in history[-4:]) if history else "  (first frame)"
     return (
         "You are a fast real-time vision pilot controlling a small differential-drive combat robot "
-        "seen from a stationary camera.\n"
+        "seen from a stationary, NON-MIRRORED overhead/angled camera.\n"
         f"GOAL: {goal}\n"
         f"{mode_note}\n"
+        "VERIFIED KINEMATICS (CRITICAL — DO NOT GUESS):\n"
+        "- Camera is NOT mirrored.\n"
+        "- `steering > 0` (+0.1 to +1.0) rotates the robot CLOCKWISE (CW) viewed from above "
+        "(right turn from the robot's own front).\n"
+        "- `steering < 0` (-0.1 to -1.0) rotates the robot COUNTER-CLOCKWISE (CCW) viewed from above "
+        "(left turn from the robot's own front).\n"
+        "- NEVER confuse steering sign with image-left/image-right! First identify the robot's FRONT "
+        "(sloped wedge / colored front tape marker, or direction it moves under positive throttle), "
+        "then choose CLOCKWISE (+) or COUNTER-CLOCKWISE (-) to rotate its nose toward your target path.\n"
+        "- Turn rate is FAST: pure spin `throttle=0, steering=+0.85` for `0.35s` rotates ~180 deg (~500 deg/s). "
+        "For smooth curved arcs use gentle steering (±0.20 to ±0.45) with forward throttle (0.65 to 0.90); "
+        "for small spot-turns use short pulses (0.12-0.20s) or moderate steering (±0.40 to ±0.60) so you do not overshoot.\n"
         "RULES:\n"
         "- Output strict JSON only.\n"
-        "- On the first 1-2 frames, observe how the robot moves so you adapt immediately if steering/throttle "
-        "appears mirrored from the camera viewpoint.\n"
-        "- Keep clear of furniture legs, walls, and the edges of the camera frame.\n"
+        "- Keep clear of furniture legs, walls, obstacles, and the edges of the camera frame.\n"
         "- Never stop early unless the goal is achieved (`done=true`) or the robot is about to leave frame.\n"
         f"RECENT ACTIONS:\n{hist_block}\n"
-        "Inspect the attached live frame and choose the next smooth drive command."
+        "Inspect the attached live frame, identify the robot's front heading, and choose the next smooth drive command."
     )
 
 
