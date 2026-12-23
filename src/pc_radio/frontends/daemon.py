@@ -8,6 +8,7 @@ import os
 import socket
 import threading
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -22,12 +23,18 @@ from pc_radio.frontends.camera import (
 )
 from pc_radio.frontends.motion_skills import MotionSkillEngine
 from pc_radio.frontends.vision_guard import (
+    DEFAULT_ASPECT,
     ArenaObservation,
     ArenaTracker,
     CarpetKinematics,
     MarkerColor,
-    ObstacleColor,
     run_startup_calibration,
+)
+from pc_radio.frontends.warp import (
+    DEFAULT_WARP_PATH,
+    FloorWarp,
+    load_floor_warp,
+    save_floor_warp,
 )
 
 DEFAULT_SOCKET_PATH = Path("/tmp/pc-radio.sock")
@@ -61,8 +68,8 @@ class RadioDaemonServer:
         settle_s: float = 0.25,
         enable_camera: bool = False,
         camera: PersistentCamera | None = None,
+        enable_warp: bool = True,
         marker_color: MarkerColor = "yellow",
-        obstacle_color: ObstacleColor = "none",
     ) -> None:
         self._controller = controller
         self._socket_path = Path(socket_path)
@@ -73,12 +80,11 @@ class RadioDaemonServer:
         self._max_weapon_s = max(0.05, float(max_weapon_s))
         self._settle_s = max(0.0, float(settle_s))
         self._enable_camera = enable_camera
+        self._enable_warp = enable_warp
         self._camera = camera
 
         self._tracker_lock = threading.Lock()
-        self._tracker = ArenaTracker(
-            marker_color=marker_color, obstacle_color=obstacle_color
-        )
+        self._tracker = ArenaTracker(marker_color=marker_color)
         self._kinematics = CarpetKinematics(
             frame_s=self._controller.config.ppm.frame_length_us / 1_000_000.0
         )
@@ -87,6 +93,8 @@ class RadioDaemonServer:
             pulse_and_settle_fn=self._pulse_and_settle,
             cancel_pulse_fn=self._cancel_active_pulse,
             kinematics=self._kinematics,
+            seed_callback=self._on_robot_seed,
+            set_keepouts_callback=self._on_keepouts_update,
         )
 
         self._server_sock: socket.socket | None = None
@@ -130,7 +138,18 @@ class RadioDaemonServer:
             self._controller.arm_drive()
 
         if self._enable_camera and self._camera is None:
-            cam = PersistentCamera(self._controller.config.camera)
+            cam_cfg = self._controller.config.camera
+            initial_warp: FloorWarp | None = None
+            if (
+                self._enable_warp
+                and cam_cfg.floor_corners is None
+                and not cam_cfg.warp_file
+                and DEFAULT_WARP_PATH.is_file()
+            ):
+                initial_warp = load_floor_warp(DEFAULT_WARP_PATH)
+            cam = PersistentCamera(cam_cfg, floor_warp=initial_warp)
+            if not self._enable_warp:
+                cam.set_floor_warp(None)
             try:
                 cam.start()
                 self._camera = cam
@@ -259,16 +278,25 @@ class RadioDaemonServer:
         self._controller.set_drive(0.0, 0.0)
         self._last_motion_end_s = time.monotonic()
 
+    def _on_robot_seed(
+        self, x: float, y: float, heading_deg: float | None
+    ) -> None:
+        with self._tracker_lock:
+            self._tracker.set_robot_seed(x, y, heading_deg)
+
+    def _on_keepouts_update(
+        self, keepouts: Sequence[tuple[float, float, float]]
+    ) -> None:
+        with self._tracker_lock:
+            self._tracker.set_keepouts(keepouts)
+
     def _configure_tracker(self, req: dict[str, Any]) -> None:
         mc = req.get("marker_color")
-        oc = req.get("obstacle_color")
-        if mc is None and oc is None:
+        if mc is None:
             return
         with self._tracker_lock:
             if mc in ("yellow", "orange", "green", "magenta", "cyan", "none"):
                 self._tracker.marker_color = mc
-            if oc in ("none", "blue"):
-                self._tracker.obstacle_color = oc
 
     def _observe_now(self, *, wait_fresh: bool = False) -> ArenaObservation | None:
         if not self.camera_ready or self._camera is None:
@@ -285,6 +313,13 @@ class RadioDaemonServer:
             return None, 0.0
         max_frames = max(1, int(round(self._max_move_s / max(0.005, self._kinematics.frame_s))))
         frames = max(1, min(max_frames, int(n_frames)))
+
+        before_frame = None
+        if self.camera_ready and self._camera is not None:
+            try:
+                before_frame = self._camera.get_latest_frame(wait_fresh=False)
+            except Exception:
+                before_frame = None
 
         with self._hold_lock:
             self._hold_deadline_s = None
@@ -317,6 +352,28 @@ class RadioDaemonServer:
             frame, settle_s = self._camera.wait_until_settled(min_after_ts=pulse_end_ts)
             with self._tracker_lock:
                 obs = self._tracker.observe_frame(frame)
+                # Zero-tape motion-delta fusion when static/dark tracking misses the moved robot
+                if before_frame is not None and (obs is None or not obs.robot_detected):
+                    aspect = (
+                        (frame.height / frame.width)
+                        if frame.width > 0
+                        else DEFAULT_ASPECT
+                    )
+                    motion = self._tracker.observe_motion_delta(
+                        before_frame,
+                        frame,
+                        aspect=aspect,
+                        expected_near=self._tracker.last_robot_pos,
+                    )
+                    if motion is not None:
+                        obs = ArenaObservation(
+                            robot_detected=True,
+                            robot_x=round(motion[0], 4),
+                            robot_y=round(motion[1], 4),
+                            heading_source="none",
+                            aspect_ratio=round(aspect, 4),
+                            frame_age_ms=round(frame.age_ms, 1),
+                        )
             return obs, settle_s
 
         if self._settle_s > 0.0:
@@ -326,6 +383,7 @@ class RadioDaemonServer:
     def _status_dict(self) -> dict[str, Any]:
         frame = self._controller.last_frame
         hud = self._skill_engine.hud_state()
+        cur_warp = getattr(self._camera, "floor_warp", None) if self._camera else None
         return {
             "ok": True,
             "state": self._controller.state.value,
@@ -342,8 +400,11 @@ class RadioDaemonServer:
             "camera_mode": self._camera.negotiated_mode if self._camera else "",
             "camera_fps": self._camera.measured_fps if self._camera else 0.0,
             "camera_error": self._camera_error,
+            "warp_enabled": bool(getattr(self._camera, "warp_enabled", False)) if self._camera else False,
+            "warp_corners": [list(c) for c in cur_warp.corners] if cur_warp is not None else None,
             "throttled": self._throttled_status,
             "active_skill": hud["skill_status"],
+            "active_keepouts": [list(k) for k in self._tracker.keepout_circles],
             "kinematics": self._kinematics.to_dict(),
         }
 
@@ -358,6 +419,12 @@ class RadioDaemonServer:
 
         if cmd == "observe":
             return self._execute_observe(req)
+
+        if cmd == "seed_robot":
+            return self._execute_seed_robot(req)
+
+        if cmd == "set_warp":
+            return self._execute_set_warp(req)
 
         if cmd == "cancel_skill":
             # NEVER acquires _action_lock -> instant preemption!
@@ -425,6 +492,69 @@ class RadioDaemonServer:
             return self._execute_weapon(req)
 
         return {"ok": False, "error": f"Unknown command '{cmd}'"}
+
+    def _execute_seed_robot(self, req: dict[str, Any]) -> dict[str, Any]:
+        """Seed expected robot pose/heading (e.g. from Gemini VLM) without blocking motion."""
+        try:
+            x = float(req["x"])
+            y = float(req["y"])
+            hdg = float(req["heading_deg"]) if req.get("heading_deg") is not None else None
+        except (KeyError, TypeError, ValueError) as exc:
+            return {"ok": False, "error": f"seed_robot requires numeric x and y: {exc}"}
+        res = self._skill_engine.seed_robot(x=x, y=y, heading_deg=hdg)
+        return {
+            "ok": True,
+            "result": res.to_dict(),
+            "hud_state": self._skill_engine.hud_state(),
+        }
+
+    def _execute_set_warp(self, req: dict[str, Any]) -> dict[str, Any]:
+        """Live-configure or clear the 4-point bird's-eye floor homography on the warm camera."""
+        if not self.camera_ready or self._camera is None:
+            return {
+                "ok": False,
+                "error": self._camera_error or "Daemon warm camera is not enabled.",
+            }
+        if not hasattr(self._camera, "set_floor_warp"):
+            return {"ok": False, "error": "Active camera does not support live floor warp."}
+
+        save_path = Path(str(req.get("path") or DEFAULT_WARP_PATH))
+        if bool(req.get("clear", False)):
+            self._camera.set_floor_warp(None)
+            if bool(req.get("remove_file", False)) and save_path.exists():
+                try:
+                    save_path.unlink()
+                except OSError:
+                    pass
+            res = self._status_dict()
+            res["message"] = "Floor warp cleared (raw angled view restored)."
+            return res
+
+        raw_corners = req.get("corners")
+        if not raw_corners:
+            return {"ok": False, "error": "set_warp requires `corners` (4 [x, y] pairs) or `clear: true`."}
+        try:
+            corners = tuple((float(pt[0]), float(pt[1])) for pt in raw_corners)
+            warp = FloorWarp(
+                corners=corners,  # type: ignore[arg-type]
+                out_width=int(req.get("out_width", 640)),
+                out_height=int(req.get("out_height", 480)),
+                margin=float(req.get("margin", 0.08)),
+            )
+            warp.validate()
+        except Exception as exc:
+            return {"ok": False, "error": f"Invalid floor warp: {exc}"}
+
+        self._camera.set_floor_warp(warp)
+        saved_to: str | None = None
+        if bool(req.get("save", True)):
+            saved_to = str(save_floor_warp(warp, save_path))
+        res = self._status_dict()
+        res["warp"] = warp.to_dict()
+        if saved_to is not None:
+            res["saved_path"] = saved_to
+        res["message"] = "4-point bird's-eye floor warp active."
+        return res
 
     def _execute_observe(self, req: dict[str, Any]) -> dict[str, Any]:
         """Non-blocking atomic frame + tracker observation + HUD state (for Live pilot & track-check)."""
@@ -692,6 +822,22 @@ class RadioDaemonServer:
             # Never blocks on _action_lock!
             reason = str(args.get("reason", "stopped"))
             res = self._skill_engine.stop_robot(reason=reason)
+            return {
+                "ok": True,
+                "skill": skill,
+                "result": res.to_dict(),
+                "hud_state": self._skill_engine.hud_state(),
+            }
+
+        if skill == "locate_robot":
+            # Gemini-seeded robot localization (non-blocking vision seed!)
+            try:
+                x = float(args["x"])
+                y = float(args["y"])
+                hdg = float(args["heading_deg"]) if args.get("heading_deg") is not None else None
+            except (KeyError, TypeError, ValueError) as exc:
+                return {"ok": False, "error": f"Invalid arguments for locate_robot: {exc}"}
+            res = self._skill_engine.seed_robot(x=x, y=y, heading_deg=hdg)
             return {
                 "ok": True,
                 "skill": skill,

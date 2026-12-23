@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from pc_radio.core.types import CameraConfig
+from pc_radio.frontends.warp import FloorWarp, load_floor_warp
 
 DEFAULT_SNAP_PATH = Path("/tmp/battlebot_view.jpg")
 JPEG_SOI = b"\xff\xd8"
@@ -149,7 +150,11 @@ class PersistentCamera:
          when OpenCV is not installed.
     """
 
-    def __init__(self, camera: CameraConfig | None = None) -> None:
+    def __init__(
+        self,
+        camera: CameraConfig | None = None,
+        floor_warp: FloorWarp | None = None,
+    ) -> None:
         self._cfg = camera or CameraConfig()
         self._cap: Any | None = None
         self._proc: subprocess.Popen[bytes] | None = None
@@ -162,6 +167,50 @@ class PersistentCamera:
         self._error: str | None = None
         self._backend_name = "stopped"
         self._negotiated_mode = ""
+        self._floor_warp: FloorWarp | None = None
+
+        if floor_warp is not None:
+            floor_warp.validate()
+            self._floor_warp = floor_warp
+        elif self._cfg.floor_corners is not None:
+            fc = self._cfg.floor_corners
+            if len(fc) != 4:
+                raise ValueError(
+                    f"CameraConfig.floor_corners must have 4 corners, got {len(fc)}"
+                )
+            auto_warp = FloorWarp(
+                corners=(
+                    (float(fc[0][0]), float(fc[0][1])),
+                    (float(fc[1][0]), float(fc[1][1])),
+                    (float(fc[2][0]), float(fc[2][1])),
+                    (float(fc[3][0]), float(fc[3][1])),
+                ),
+                out_width=self._cfg.width,
+                out_height=self._cfg.height,
+            )
+            auto_warp.validate()
+            self._floor_warp = auto_warp
+        elif self._cfg.warp_file:
+            self._floor_warp = load_floor_warp(Path(self._cfg.warp_file))
+
+    @property
+    def floor_warp(self) -> FloorWarp | None:
+        """Current active bird's-eye floor homography, or `None` if unwarped."""
+        with self._cond:
+            return self._floor_warp
+
+    @property
+    def warp_enabled(self) -> bool:
+        """True when a floor homography warp is configured on this camera."""
+        with self._cond:
+            return self._floor_warp is not None
+
+    def set_floor_warp(self, warp: FloorWarp | None) -> None:
+        """Thread-safely enable, replace, or disable (`None`) live floor homography warping."""
+        if warp is not None:
+            warp.validate()
+        with self._cond:
+            self._floor_warp = warp
 
     @property
     def is_running(self) -> bool:
@@ -257,14 +306,17 @@ class PersistentCamera:
             chosen_cap = cap
             chosen_mode = f"{act_w}x{act_h} {fourcc_str}@{act_fps}fps"
             with self._cond:
+                warp = self._floor_warp
+            stored_frame = warp.warp_bgr(good_frame) if warp is not None else good_frame
+            with self._cond:
                 now = time.monotonic()
                 self._frame_seq += 1
                 self._latest_frame = RawFrame(
                     timestamp_s=now,
                     seq=self._frame_seq,
-                    width=good_frame.shape[1],
-                    height=good_frame.shape[0],
-                    bgr=good_frame,
+                    width=int(stored_frame.shape[1]),
+                    height=int(stored_frame.shape[0]),
+                    bgr=stored_frame,
                     jpeg=None,
                     backend="opencv",
                 )
@@ -302,6 +354,10 @@ class PersistentCamera:
             ok, bgr = cap.retrieve()
             if not ok or bgr is None:
                 continue
+            with self._cond:
+                warp = self._floor_warp
+            if warp is not None:
+                bgr = warp.warp_bgr(bgr)
             with self._cond:
                 self._frame_seq += 1
                 self._latest_frame = RawFrame(
@@ -407,6 +463,17 @@ class PersistentCamera:
             frames = extract_jpegs_from_buffer(buf)
             if frames:
                 now = time.monotonic()
+                latest_jpeg = frames[-1]
+                frame_w = self._cfg.stream_width
+                frame_h = self._cfg.stream_height
+                with self._cond:
+                    warp = self._floor_warp
+                if warp is not None:
+                    warped_jpeg = warp.warp_jpeg(latest_jpeg)
+                    if warped_jpeg is not latest_jpeg:
+                        latest_jpeg = warped_jpeg
+                        frame_w = warp.out_width
+                        frame_h = warp.out_height
                 with self._cond:
                     # Only advance seq by 1 per read batch so draining buffered pipe bursts
                     # cannot fool min_new_frames into counting stale frames as fresh!
@@ -414,10 +481,10 @@ class PersistentCamera:
                     self._latest_frame = RawFrame(
                         timestamp_s=now,
                         seq=self._frame_seq,
-                        width=self._cfg.stream_width,
-                        height=self._cfg.stream_height,
+                        width=frame_w,
+                        height=frame_h,
                         bgr=None,
-                        jpeg=frames[-1],
+                        jpeg=latest_jpeg,
                         backend="ffmpeg",
                     )
                     self._frame_times.append(now)

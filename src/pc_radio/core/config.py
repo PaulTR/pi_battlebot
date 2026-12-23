@@ -104,6 +104,35 @@ def load_robot_config(path: str | Path | None = None) -> RobotConfig:
             slew_us_per_s=float(ch_data.get("slew_us_per_s", 0.0)),
         )
 
+    raw_floor_corners = camera_sec.get("floor_corners")
+    floor_corners: tuple[tuple[float, float], ...] | None = None
+    if raw_floor_corners is not None:
+        if isinstance(raw_floor_corners, str):
+            parts = [part.strip() for part in raw_floor_corners.strip().split(";")]
+            parsed_pts: list[tuple[float, float]] = []
+            for idx, part in enumerate(parts):
+                coords = [c.strip() for c in part.split(",")]
+                if len(coords) != 2:
+                    raise ValueError(
+                        f"camera.floor_corners entry {idx + 1} ({part!r}) must be 'x,y'"
+                    )
+                parsed_pts.append((float(coords[0]), float(coords[1])))
+            floor_corners = tuple(parsed_pts)
+        elif isinstance(raw_floor_corners, list):
+            parsed_pts = []
+            for idx, item in enumerate(raw_floor_corners):
+                if not isinstance(item, (list, tuple)) or len(item) != 2:
+                    raise ValueError(
+                        f"camera.floor_corners[{idx}] must be a [x, y] pair, got {item!r}"
+                    )
+                parsed_pts.append((float(item[0]), float(item[1])))
+            floor_corners = tuple(parsed_pts)
+        else:
+            raise ValueError(
+                "camera.floor_corners must be a list of 4 [x, y] pairs, "
+                f"got {type(raw_floor_corners).__name__}"
+            )
+
     camera = CameraConfig(
         device=str(camera_sec.get("device", "/dev/video0")),
         width=int(camera_sec.get("width", 640)),
@@ -118,6 +147,8 @@ def load_robot_config(path: str | Path | None = None) -> RobotConfig:
         gain=int(camera_sec.get("gain", 20)),
         backlight_compensation=int(camera_sec.get("backlight_compensation", 1)),
         power_line_frequency=int(camera_sec.get("power_line_frequency", 2)),
+        floor_corners=floor_corners,
+        warp_file=str(camera_sec.get("warp_file", "")).strip(),
     )
 
     cfg = RobotConfig(

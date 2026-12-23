@@ -15,7 +15,10 @@ from pc_radio.frontends.motion_skills import (
 )
 from pc_radio.frontends.vision_guard import (
     DEFAULT_ASPECT,
+    TRACK_H,
+    TRACK_W,
     ArenaObservation,
+    ArenaTracker,
     CarpetKinematics,
     iso_dist,
     wrap_angle_deg,
@@ -261,3 +264,132 @@ def test_move_relative_off_frame_open_loop_backtrack_and_hud_fallback(tmp_path: 
     )
     assert len(rendered) > 0
     assert out_hud.read_bytes() == rendered
+
+
+def test_segment_hits_keepout_uses_tighter_0035_default_margin() -> None:
+    ko = KeepoutCircle(x=0.50, y=0.50, radius=0.14)
+    # Clearance = 0.042 > 0.035 (would have been pinched off by old 0.05 margin!) -> clear
+    y_clear = 0.50 + (0.14 + 0.042) / DEFAULT_ASPECT
+    assert segment_hits_keepout(0.25, y_clear, 0.75, y_clear, ko) is False
+    # Clearance = 0.025 < 0.035 -> still blocked
+    y_hit = 0.50 + (0.14 + 0.025) / DEFAULT_ASPECT
+    assert segment_hits_keepout(0.25, y_hit, 0.75, y_hit, ko) is True
+
+
+def test_seed_robot_sets_gemini_seeded_heading_and_invokes_callbacks() -> None:
+    sim = _SimCarpetBot(x=0.84, y=0.50, hdg=-90.0, marker_visible=False)
+    seeds: list[tuple[float, float, float | None]] = []
+    keepout_pushes: list[tuple[tuple[float, float, float], ...]] = []
+
+    eng = MotionSkillEngine(
+        sim.observe,
+        sim.pulse,
+        sim.cancel,
+        clock_fn=sim.clock,
+        seed_callback=lambda x, y, h: seeds.append((x, y, h)),
+        set_keepouts_callback=lambda kos: keepout_pushes.append(tuple(kos)),
+    )
+
+    # 1) seed_robot records gemini_seeded heading and fires seed_callback
+    res_seed = eng.seed_robot(0.84, 0.50, heading_deg=-90.0)
+    assert res_seed.status == "reached"
+    assert res_seed.heading_deg == pytest.approx(-90.0, abs=0.1)
+    assert res_seed.heading_source == "gemini_seeded"
+    assert res_seed.robot_pos == (0.84, 0.5)
+    assert seeds == [(0.84, 0.5, -90.0)]
+
+    # 2) Even after a 2.0s VLM round-trip pause, markerless drive_to uses the seed without blind probing
+    #    and pushes keepout_circles automatically to set_keepouts_callback!
+    sim.now_s += 2.0
+    res_drive = eng.drive_to(
+        0.84,
+        0.24,
+        arrival_radius=0.06,
+        keepout_circles=[{"x": 0.55, "y": 0.42, "radius": 0.14}],
+    )
+    assert res_drive.status == "reached"
+    assert res_drive.heading_source == "motion_inferred"
+    assert iso_dist(sim.x, sim.y, 0.84, 0.24, DEFAULT_ASPECT) <= 0.065
+    assert keepout_pushes == [((0.55, 0.42, 0.14),)]
+
+
+def test_markerless_follow_waypoints_runs_smoothly_with_tracker_anti_hijack() -> None:
+    """End-to-end zero-tape multi-waypoint test with live ArenaTracker + huge stationary hexapod."""
+    sim = _SimCarpetBot(x=0.80, y=0.72, hdg=-90.0, marker_visible=False)
+    tracker = ArenaTracker(marker_color="none")
+
+    def render_frame() -> bytes:
+        buf = bytearray(TRACK_W * TRACK_H * 3)
+        for i in range(TRACK_W * TRACK_H):
+            buf[i * 3 : i * 3 + 3] = b"\x91\x91\x91"
+
+        def disk(cx: float, cy: float, r_iso: float, rgb: tuple[int, int, int]) -> None:
+            cx_px, cy_px, r_px = cx * TRACK_W, cy * TRACK_H, r_iso * TRACK_W
+            for py in range(max(0, int(cy_px - r_px - 1)), min(TRACK_H, int(cy_px + r_px + 2))):
+                for px in range(max(0, int(cx_px - r_px - 1)), min(TRACK_W, int(cx_px + r_px + 2))):
+                    if math.hypot(px + 0.5 - cx_px, py + 0.5 - cy_px) <= r_px:
+                        idx = (py * TRACK_W + px) * 3
+                        buf[idx : idx + 3] = bytes(rgb)
+
+        # Huge stationary dark hexapod in arena center
+        disk(0.52, 0.48, 0.105, (20, 22, 26))
+        # Smaller markerless combat robot
+        disk(sim.x, sim.y, 0.045, (18, 18, 20))
+        return bytes(buf)
+
+    def observe_via_tracker() -> ArenaObservation:
+        return tracker.observe_rgb(render_frame(), TRACK_W, TRACK_H)
+
+    def pulse_via_tracker(thr: float, ste: float, n_frames: int) -> tuple[ArenaObservation, float]:
+        _, settle = sim.pulse(thr, ste, n_frames)
+        return observe_via_tracker(), settle
+
+    eng = MotionSkillEngine(
+        observe_via_tracker,
+        pulse_via_tracker,
+        sim.cancel,
+        clock_fn=sim.clock,
+        seed_callback=tracker.set_robot_seed,
+        set_keepouts_callback=tracker.set_keepouts,
+    )
+
+    # Seed with slightly rough heading (-75° vs true -90°); motion-inferred heading refines automatically!
+    seed_res = eng.seed_robot(0.80, 0.72, heading_deg=-75.0)
+    assert seed_res.status == "reached"
+    assert seed_res.heading_source == "gemini_seeded"
+
+    res = eng.follow_waypoints(
+        [
+            {"x": 0.80, "y": 0.18},
+            {"x": 0.24, "y": 0.18},
+            {"x": 0.24, "y": 0.76},
+        ],
+        waypoint_radius=0.07,
+        keepout_circles=[{"x": 0.52, "y": 0.48, "radius": 0.13}],
+        total_timeout_s=8.0,
+    )
+    assert tracker.keepout_circles == ((0.52, 0.48, 0.13),)
+    assert res.waypoints_total == 3
+    assert res.waypoints_completed >= 2
+    assert res.status in ("reached", "partial_timeout")
+    assert res.robot_pos is not None
+    # Never hijacked onto the stationary hexapod!
+    assert iso_dist(res.robot_pos[0], res.robot_pos[1], 0.52, 0.48, DEFAULT_ASPECT) > 0.16
+
+    # Unseeded markerless follow_waypoints bootstraps heading on WP1 and carries it across WP2!
+    sim_unseeded = _SimCarpetBot(x=0.30, y=0.76, hdg=0.0, marker_visible=False)
+    eng_unseeded = MotionSkillEngine(
+        sim_unseeded.observe,
+        sim_unseeded.pulse,
+        sim_unseeded.cancel,
+        clock_fn=sim_unseeded.clock,
+    )
+    res_u = eng_unseeded.follow_waypoints(
+        [{"x": 0.76, "y": 0.76}, {"x": 0.76, "y": 0.24}],
+        waypoint_radius=0.07,
+        keepout_circles=[{"x": 0.52, "y": 0.50, "radius": 0.11}],
+        total_timeout_s=8.0,
+    )
+    assert res_u.status == "reached"
+    assert res_u.waypoints_completed == 2
+    assert res_u.heading_source == "motion_inferred"

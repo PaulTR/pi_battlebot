@@ -54,6 +54,8 @@ MAX_WAYPOINTS_HARD = 4
 MAX_WAYPOINTS_TIMEOUT_S = 8.0
 MAX_PROPAGATE_AGE_S = 0.8
 MAX_PROPAGATE_PULSES = 2
+MAX_INFERRED_AGE_S = 6.0
+MAX_SEED_AGE_S = 15.0
 
 
 @dataclass(frozen=True)
@@ -113,7 +115,7 @@ def segment_hits_keepout(
     keepout: KeepoutCircle,
     *,
     aspect: float = DEFAULT_ASPECT,
-    extra_margin: float = 0.05,
+    extra_margin: float = 0.035,
 ) -> bool:
     """Check if the isotropic segment `(x1,y1)->(x2,y2)` violates `keepout` + `extra_margin`.
 
@@ -190,12 +192,16 @@ class MotionSkillEngine:
         *,
         kinematics: CarpetKinematics | None = None,
         clock_fn: Callable[[], float] = time.monotonic,
+        seed_callback: Callable[[float, float, float | None], None] | None = None,
+        set_keepouts_callback: Callable[[Sequence[tuple[float, float, float]]], None] | None = None,
     ) -> None:
         self._observe_fn = observe_fn
         self._pulse_fn = pulse_and_settle_fn
         self._cancel_pulse_fn = cancel_pulse_fn
         self.kinematics = kinematics or CarpetKinematics()
         self._clock = clock_fn
+        self._seed_callback = seed_callback
+        self._set_keepouts_callback = set_keepouts_callback
 
         self._cancel_event = threading.Event()
         self._state_lock = threading.Lock()
@@ -203,8 +209,9 @@ class MotionSkillEngine:
         self._active_waypoints: list[tuple[float, float]] = []
         self._active_keepouts: list[tuple[float, float, float]] = []
 
-        # Brief edge heading persistence (<= 0.8s / 2 pulses) + last drive axis for backtrack hints
+        # Heading persistence (seeded, motion-inferred, or bounded dead-reckoned propagation)
         self._last_heading: float | None = None
+        self._last_heading_source: HeadingSource = "none"
         self._last_heading_ts: float = 0.0
         self._propagated_pulses: int = 0
         self._last_drive_sign: float = 1.0  # +1 forward, -1 reverse
@@ -244,10 +251,16 @@ class MotionSkillEngine:
             self._active_waypoints = []
             self._active_keepouts = []
 
+    def _push_keepouts(self, keepouts: Sequence[KeepoutCircle]) -> None:
+        if self._set_keepouts_callback is not None and keepouts:
+            self._set_keepouts_callback(
+                tuple((round(k.x, 4), round(k.y, 4), round(k.radius, 4)) for k in keepouts)
+            )
+
     def _resolve_heading(
         self, obs: ArenaObservation | None
     ) -> tuple[float | None, HeadingSource]:
-        """Return `(heading_deg, heading_source)` with bounded dead-reckoned edge propagation."""
+        """Return `(heading_deg, heading_source)` with bounded seeded/inferred/propagated persistence."""
         if obs is None or not obs.robot_detected:
             return None, "none"
         now = self._clock()
@@ -255,22 +268,88 @@ class MotionSkillEngine:
             "front_marker",
             "motion_inferred",
         ):
-            self._last_heading = obs.heading_deg
+            self._last_heading = wrap_angle_deg(obs.heading_deg)
+            self._last_heading_source = obs.heading_source
             self._last_heading_ts = now
             self._propagated_pulses = 0
-            return obs.heading_deg, obs.heading_source
-        if (
-            self._last_heading is not None
-            and (now - self._last_heading_ts) <= MAX_PROPAGATE_AGE_S
-            and self._propagated_pulses <= MAX_PROPAGATE_PULSES
-        ):
-            return round(self._last_heading, 1), "propagated"
+            return round(self._last_heading, 1), obs.heading_source
+        if self._last_heading is not None:
+            age = max(0.0, now - self._last_heading_ts)
+            if (
+                self._last_heading_source == "gemini_seeded"
+                and self._propagated_pulses == 0
+                and age <= MAX_SEED_AGE_S
+            ):
+                return round(self._last_heading, 1), "gemini_seeded"
+            if (
+                self._last_heading_source == "motion_inferred"
+                and self._propagated_pulses == 0
+                and age <= MAX_INFERRED_AGE_S
+            ):
+                return round(self._last_heading, 1), "motion_inferred"
+            if age <= MAX_PROPAGATE_AGE_S and self._propagated_pulses <= MAX_PROPAGATE_PULSES:
+                return round(self._last_heading, 1), "propagated"
         return None, "none"
 
     def _record_inferred_heading(self, heading_deg: float) -> None:
-        self._last_heading = wrap_angle_deg(heading_deg)
+        self._last_heading = round(wrap_angle_deg(heading_deg), 1)
+        self._last_heading_source = "motion_inferred"
         self._last_heading_ts = self._clock()
         self._propagated_pulses = 0
+
+    def seed_robot(
+        self,
+        x: float,
+        y: float,
+        heading_deg: float | None = None,
+    ) -> SkillResult:
+        """Seed expected robot pose/heading (e.g. from Gemini VLM) into both tracker and skill engine."""
+        t0 = self._clock()
+        sx = round(max(0.0, min(1.0, float(x))), 4)
+        sy = round(max(0.0, min(1.0, float(y))), 4)
+        wrapped_hdg = (
+            round(wrap_angle_deg(float(heading_deg)), 1)
+            if heading_deg is not None
+            else None
+        )
+        if wrapped_hdg is not None:
+            self._last_heading = wrapped_hdg
+            self._last_heading_source = "gemini_seeded"
+            self._last_heading_ts = t0
+            self._propagated_pulses = 0
+        if self._seed_callback is not None:
+            self._seed_callback(sx, sy, wrapped_hdg)
+
+        obs = self._observe_fn()
+        if (
+            obs is not None
+            and obs.robot_detected
+            and obs.robot_x is not None
+            and obs.robot_y is not None
+        ):
+            pos: tuple[float, float] = (obs.robot_x, obs.robot_y)
+            obs_note = f"; tracker locked at ({obs.robot_x:.2f},{obs.robot_y:.2f})"
+        else:
+            pos = (sx, sy)
+            obs_note = "; tracker seed stored"
+
+        if wrapped_hdg is not None:
+            res_hdg: float | None = wrapped_hdg
+            res_src: HeadingSource = "gemini_seeded"
+            hdg_note = f" hdg={wrapped_hdg:+.1f}° ({compass_label(wrapped_hdg)})"
+        else:
+            res_hdg, res_src = self._resolve_heading(obs)
+            hdg_note = ""
+
+        return SkillResult(
+            status="reached",
+            robot_pos=pos,
+            heading_deg=res_hdg,
+            heading_source=res_src,
+            pulses_used=0,
+            elapsed_s=max(0.0, self._clock() - t0),
+            detail=f"seeded robot at ({sx:.2f},{sy:.2f}){hdg_note}{obs_note}",
+        )
 
     def _do_pulse(
         self, throttle: float, steering: float, n_frames: int
@@ -289,6 +368,8 @@ class MotionSkillEngine:
                 steering, n_frames * self.kinematics.frame_s
             )
             self._last_heading = wrap_angle_deg(self._last_heading + pred)
+            self._last_heading_source = "propagated"
+            self._last_heading_ts = self._clock()
             self._propagated_pulses += 1
         if self._cancel_event.is_set():
             return obs, True
@@ -655,6 +736,15 @@ class MotionSkillEngine:
                     )
                 step_moved = iso_dist(prev_x, prev_y, next_obs.robot_x, next_obs.robot_y, aspect)
                 new_hdg, new_src = self._resolve_heading(next_obs)
+                if new_src != "front_marker" and step_moved >= 0.022:
+                    actual_dir = iso_angle_deg(
+                        next_obs.robot_x - prev_x, next_obs.robot_y - prev_y, aspect
+                    )
+                    inferred = round(
+                        wrap_angle_deg(actual_dir + 180.0) if reverse else actual_dir, 1
+                    )
+                    self._record_inferred_heading(inferred)
+                    new_hdg, new_src = inferred, "motion_inferred"
                 drift = (
                     wrap_angle_deg(new_hdg - prev_hdg)
                     if (prev_hdg is not None and new_hdg is not None)
@@ -733,6 +823,7 @@ class MotionSkillEngine:
                 waypoints=[(tx, ty)],
                 keepouts=keepouts,
             )
+            self._push_keepouts(keepouts)
 
         pulses = 0
         try:
@@ -745,6 +836,13 @@ class MotionSkillEngine:
 
             # Markerless heading bootstrap: 1 short safe probe to infer heading from displacement!
             hdg, hdg_src = self._resolve_heading(obs)
+            if (
+                hdg is None
+                and _nested
+                and self._last_heading is not None
+                and (self._clock() - self._last_heading_ts) <= MAX_PROPAGATE_AGE_S
+            ):
+                hdg, hdg_src = round(self._last_heading, 1), "propagated"
             if hdg is None:
                 for probe_frames in (6, 8):
                     if (obs.min_edge_margin or 0.0) < 0.14:
@@ -770,8 +868,8 @@ class MotionSkillEngine:
                         break
                     probe_d = iso_dist(px0, py0, obs.robot_x, obs.robot_y, aspect)
                     if probe_d >= 0.02:
-                        inferred = iso_angle_deg(
-                            obs.robot_x - px0, obs.robot_y - py0, aspect
+                        inferred = round(
+                            iso_angle_deg(obs.robot_x - px0, obs.robot_y - py0, aspect), 1
                         )
                         self._record_inferred_heading(inferred)
                         hdg, hdg_src = inferred, "motion_inferred"
@@ -885,6 +983,7 @@ class MotionSkillEngine:
                         new_hdg = wrap_angle_deg(prev_hdg + pred_delta)
                         new_src = "propagated"
                         self._last_heading = new_hdg
+                        self._last_heading_source = "propagated"
                         self._last_heading_ts = self._clock()
                     else:
                         delta = wrap_angle_deg(new_hdg - prev_hdg)
@@ -973,13 +1072,13 @@ class MotionSkillEngine:
                 obs = next_obs
                 moved = iso_dist(prev_x, prev_y, obs.robot_x, obs.robot_y, aspect)
                 new_hdg, new_src = self._resolve_heading(obs)
-                if new_hdg is None or new_src == "propagated":
-                    if moved >= 0.025:
+                if new_src != "front_marker":
+                    if moved >= 0.022:
                         actual_dir = iso_angle_deg(
                             obs.robot_x - prev_x, obs.robot_y - prev_y, aspect
                         )
-                        inferred = (
-                            wrap_angle_deg(actual_dir + 180.0) if reverse else actual_dir
+                        inferred = round(
+                            wrap_angle_deg(actual_dir + 180.0) if reverse else actual_dir, 1
                         )
                         self._record_inferred_heading(inferred)
                         new_hdg, new_src = inferred, "motion_inferred"
@@ -1136,6 +1235,7 @@ class MotionSkillEngine:
             )
 
         self._cancel_event.clear()
+        self._push_keepouts(keepouts)
         total_wps = len(parsed_wps)
         completed = 0
         total_pulses = 0

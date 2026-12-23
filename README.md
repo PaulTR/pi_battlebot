@@ -227,7 +227,25 @@ pc-radio daemon --arm-drive --max-move-s 1.5
 * **Weapon safety:** CH3 weapon stays **hard-locked OFF (`1000 µs`)** unless you explicitly pass `--allow-weapon`.
 * **Instant override:** Flip **`SwD` UP** on your FS-i6 (or press **`Ctrl-C`** in Terminal 1) at any moment.
 
-### C. Staged Bench-to-Floor Verification (Terminal 2)
+### C. Optional 4-Point Bird's-Eye Perspective Warp (For Angled Tripod Cameras)
+
+If your camera is mounted on an angled tripod (~45–60°) rather than straight overhead, a 1-minute 4-point floor homography turns the feed into a true 1:1 top-down map before both tracking and the HUD Gemini sees:
+
+```bash
+# 1) Save a raw frame with a crisp 0.1..0.9 coordinate grid to /tmp/warp_grid.jpg
+pc-radio calibrate-warp
+# Inspect from your Mac: scp <user>@battlebot.lan:/tmp/warp_grid.jpg /tmp/ && open /tmp/warp_grid.jpg
+
+# 2) Read 4 corners of a rough square on the floor (Top-Left;Top-Right;Bottom-Right;Bottom-Left):
+pc-radio calibrate-warp --corners "0.18,0.22;0.82,0.22;0.94,0.88;0.06,0.88"
+# Inspect the warped top-down result: scp <user>@battlebot.lan:/tmp/warp_result.jpg /tmp/ && open /tmp/warp_result.jpg
+
+# Disable anytime:
+pc-radio calibrate-warp --clear
+```
+*(Saved automatically to `/tmp/battlebot_warp.json` and auto-loaded by `pc-radio daemon`, or persist permanently via `floor_corners` under `[camera]` in [configs/combat_bot.toml](configs/combat_bot.toml).)*
+
+### D. Staged Bench-to-Floor Verification (Terminal 2)
 
 Activate `.venv` in Terminal 2 (`source ~/pc-radio/.venv/bin/activate`) and verify lower layers before launching Gemini Live:
 
@@ -249,22 +267,28 @@ Activate `.venv` in Terminal 2 (`source ~/pc-radio/.venv/bin/activate`) and veri
    pc-radio skill turn-to --deg 0
    pc-radio skill drive-to --x 0.72 --y 0.65
    pc-radio skill waypoints --points "0.75,0.65;0.75,0.28;0.30,0.28;0.30,0.65" --keepout 0.55,0.45,0.14
-   # Markerless open-loop test (no yellow tape required):
+   # Gemini-seeded / markerless zero-tape test:
+   pc-radio skill locate --x 0.50 --y 0.70 --heading 0
    pc-radio skill --marker-color none turn-by --deg 90
    pc-radio skill --marker-color none move-rel --distance -0.15
    ```
 
-### D. Launch Gemini Live 1 Pilot (`pc-radio live-drive`)
+### E. Launch Gemini Live 1 Pilot (`pc-radio live-drive`) + Optional Audience HUD & Voice
 
-Streams the `640×480` Visual Grounding HUD at `1.0 FPS` over WebSocket to **`gemini-live-1`** (`v1beta`). By default it runs **`--thinking medium`** (`NON_BLOCKING` motion skills with background reasoning, anti-thrash guard, and `proactive_video=False`) with phase-locked settled HUD handoffs, automatic off-frame backtracking guidance if visuals on the robot are lost, and live operator steering (type nudges like `tighter circle`, `reverse direction`, or `stop` + Enter right in SSH while driving):
+Streams the `640×480` Visual Grounding HUD at `1.0 FPS` over WebSocket to **`gemini-live-1`** (`v1beta`). By default it runs **`--thinking medium`** (`NON_BLOCKING` motion skills with background reasoning, anti-hijack keepout masking, Gemini-seeded `locate_robot` support, automatic lost-visuals backtracking, and `proactive_video=False`):
 
 ```bash
 pc-radio live-drive \
-  --goal "Drive the black robot (yellow tape marks its FRONT) in a smooth 360-degree circle around the blue hexapod without colliding or leaving the frame."
+  --hud-server \
+  --goal "Drive the black robot in a smooth 360-degree circle around the blue hexapod without colliding or leaving the frame."
 ```
-*(Useful flags: `--thinking minimal|low|medium|high`, `--fps 1.0`, `--max-seconds 0` [unlimited], `--marker-color yellow|orange|green|none`, `--obstacle-color none|blue`, `--no-calibrate`, `--no-hud`.)*
+* **Live Audience Dashboard (`--hud-server`):** Open **`http://battlebot.lan:8080`** in any browser on your LAN to watch the live `640×480` HUD stream, Gemini's live spoken transcripts, active skill log, and send live operator redirects or trigger **E-STOP** from the browser!
+* **Live Gemini Voice Commentary (`--audio-out`):** Streams Gemini's native 24 kHz voice out the Pi speaker (via `aplay`/`paplay`/`play`) with instant barge-in cut on operator redirect.
+* **Zero-Tape / Any-Robot Mode:** Pass `--marker-color none` — Gemini can point to the robot with `locate_robot(x, y, heading_deg)` and the Pi fuses motion-delta tracking automatically.
+* **Workshop Teaching Comparison (`--pure-gemini`):** Exposes *only* `turn_by` + `move_relative` (zero closed-loop local waypoints) to demonstrate Pure VLM vs. Hybrid System 2 + System 1 robotics side by side.
+* *(All flags: `--thinking minimal|low|medium|high`, `--fps 1.0`, `--max-seconds 0`, `--marker-color yellow|orange|green|magenta|cyan|none`, `--hud-server`, `--hud-port 8080`, `--audio-out`, `--pure-gemini`, `--no-calibrate`, `--no-hud`.)*
 
-### E. Interactive Agentic CLI (`agy`)
+### F. Interactive Agentic CLI (`agy`)
 
 Launch `agy` in `~/pc-radio` and point it at [AGENT_DRIVER.md](AGENT_DRIVER.md). It can call any of the closed-loop `pc-radio skill ...` commands (or `pc-radio snap` / `track-check` / `move`) directly against the running daemon.
 

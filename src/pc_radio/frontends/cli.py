@@ -29,11 +29,16 @@ from pc_radio.frontends.teleop import run_ssh_teleop
 from pc_radio.frontends.vision_guard import (
     ArenaTracker,
     MarkerColor,
-    ObstacleColor,
+)
+from pc_radio.frontends.warp import (
+    DEFAULT_WARP_PATH,
+    FloorWarp,
+    parse_corners_string,
+    render_warp_calibration_grid,
+    save_floor_warp,
 )
 
 MARKER_CHOICES = ("yellow", "orange", "green", "magenta", "cyan", "none")
-OBSTACLE_CHOICES = ("none", "blue")
 
 
 def _parse_keepouts_cli(raw_list: list[str] | None) -> list[dict[str, float]]:
@@ -217,8 +222,8 @@ def _cmd_daemon(
     max_weapon_s: float,
     settle_s: float,
     enable_camera: bool,
+    enable_warp: bool,
     marker_color: MarkerColor,
-    obstacle_color: ObstacleColor,
 ) -> int:
     cfg = load_robot_config(config_path)
     controller = CombatRobotController(
@@ -233,8 +238,8 @@ def _cmd_daemon(
         max_weapon_s=max_weapon_s,
         settle_s=settle_s,
         enable_camera=enable_camera,
+        enable_warp=enable_warp,
         marker_color=marker_color,
-        obstacle_color=obstacle_color,
     )
     daemon.start()
     st = daemon._status_dict()
@@ -245,11 +250,12 @@ def _cmd_daemon(
         if daemon.camera_ready
         else f"OFF ({st['camera_error'] or 'disabled'})"
     )
+    warp_note = "ON (bird's-eye)" if st.get("warp_enabled") else "OFF (raw)"
     print(f"pc-radio daemon listening on {socket_path}")
     print(f"  Backend: {backend} | Drive: {drive_note} | Weapon: {weapon_note}")
-    print(f"  Camera:  {cam_note}")
+    print(f"  Camera:  {cam_note} | Warp: {warp_note}")
     print(
-        f"  Tracker: marker={marker_color}, obstacle={obstacle_color} | "
+        f"  Tracker: marker={marker_color} | "
         f"Max burst: <= {max_move_s:.2f}s | Throttled: {st['throttled'] or 'n/a'}"
     )
     print("  Press Ctrl-C (or flip FS-i6 SwD UP) anytime to stop safely.")
@@ -269,7 +275,6 @@ def _cmd_camera_bench(
     socket_path: Path,
     seconds: float,
     marker_color: MarkerColor,
-    obstacle_color: ObstacleColor,
 ) -> int:
     """Measure live camera FPS, frame age, tracker ms, TX jitter, and Pi power flags."""
     if socket_path.exists():
@@ -278,7 +283,6 @@ def _cmd_camera_bench(
                 "cmd": "camera_bench",
                 "seconds": seconds,
                 "marker_color": marker_color,
-                "obstacle_color": obstacle_color,
             },
             socket_path=socket_path,
             timeout_s=max(15.0, seconds + 10.0),
@@ -288,7 +292,7 @@ def _cmd_camera_bench(
 
     cfg = load_robot_config(config_path)
     cam = PersistentCamera(cfg.camera)
-    tracker = ArenaTracker(marker_color=marker_color, obstacle_color=obstacle_color)
+    tracker = ArenaTracker(marker_color=marker_color)
     cam.start()
     try:
         t0 = time.monotonic()
@@ -338,7 +342,6 @@ def _cmd_track_check(
     socket_path: Path,
     image_path: Path | None,
     marker_color: MarkerColor,
-    obstacle_color: ObstacleColor,
     hud_out: Path | None,
 ) -> int:
     """Inspect a live frame or JPEG with ArenaTracker v2 and optionally save a 640x480 HUD preview."""
@@ -360,7 +363,6 @@ def _cmd_track_check(
                     "wait_fresh": True,
                     "include_base64": hud_out is not None,
                     "marker_color": marker_color,
-                    "obstacle_color": obstacle_color,
                 },
                 socket_path=socket_path,
                 timeout_s=5.0,
@@ -384,7 +386,7 @@ def _cmd_track_check(
                 return 1
             jpeg_bytes = Path(str(snap_resp["path"])).read_bytes()
             source = f"{snap_resp['path']} ({snap_resp.get('source', 'camera')})"
-        tracker = ArenaTracker(marker_color=marker_color, obstacle_color=obstacle_color)
+        tracker = ArenaTracker(marker_color=marker_color)
         t0 = time.monotonic()
         obs = tracker.observe_jpeg(jpeg_bytes)
         tracker_ms = round((time.monotonic() - t0) * 1000.0, 2)
@@ -416,7 +418,6 @@ def _cmd_track_check(
         "ok": True,
         "source": source,
         "marker_color": marker_color,
-        "obstacle_color": obstacle_color,
         "tracker_ms": tracker_ms,
         **obs_dict,
     }
@@ -429,7 +430,6 @@ def _cmd_track_check(
 def _cmd_calibrate(
     socket_path: Path,
     marker_color: MarkerColor,
-    obstacle_color: ObstacleColor,
     throttle: float,
     steering: float,
 ) -> int:
@@ -448,7 +448,6 @@ def _cmd_calibrate(
         {
             "cmd": "calibrate",
             "marker_color": marker_color,
-            "obstacle_color": obstacle_color,
             "cal_throttle": throttle,
             "cal_steering": steering,
         },
@@ -474,11 +473,119 @@ def _cmd_calibrate(
     return 0
 
 
+def _cmd_calibrate_warp(
+    config_path: Path | None,
+    socket_path: Path,
+    *,
+    corners_str: str | None,
+    margin: float,
+    clear: bool,
+    out_path: Path,
+    grid_out: Path,
+    result_out: Path,
+) -> int:
+    """Preview 0.1 grid or configure/clear the 4-point bird's-eye floor homography warp."""
+    daemon_up = socket_path.exists()
+
+    if clear:
+        if daemon_up:
+            resp = send_daemon_command(
+                {"cmd": "set_warp", "clear": True, "remove_file": True, "path": str(out_path)},
+                socket_path=socket_path,
+            )
+            print(json.dumps(resp, indent=2))
+            return 0 if resp.get("ok") else 1
+        if out_path.exists():
+            out_path.unlink()
+        print(json.dumps({"ok": True, "message": f"Cleared warp file {out_path}"}))
+        return 0
+
+    prev_corners = None
+    if daemon_up:
+        st = send_daemon_command({"cmd": "status"}, socket_path=socket_path)
+        if st.get("ok") and st.get("warp_enabled"):
+            prev_corners = st.get("warp_corners")
+            send_daemon_command({"cmd": "set_warp", "clear": True}, socket_path=socket_path)
+            time.sleep(0.15)
+
+    snap_resp = _snap_prefer_warm_daemon(config_path, Path("/tmp/warp_raw.jpg"), socket_path)
+    if not snap_resp.get("ok"):
+        print(json.dumps(snap_resp))
+        return 1
+    raw_jpeg = Path(str(snap_resp["path"])).read_bytes()
+
+    if not corners_str:
+        render_warp_calibration_grid(raw_jpeg, corners=None, save_path=grid_out)
+        if daemon_up and prev_corners:
+            send_daemon_command(
+                {"cmd": "set_warp", "corners": prev_corners, "save": False},
+                socket_path=socket_path,
+            )
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "grid_path": str(grid_out),
+                    "next_step": (
+                        "Inspect grid_path to read 4 floor square corners (TL;TR;BR;BL), then run: "
+                        'pc-radio calibrate-warp --corners "x1,y1;x2,y2;x3,y3;x4,y4"'
+                    ),
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    corners = parse_corners_string(corners_str)
+    warp = FloorWarp(corners=corners, margin=margin)
+    warp.validate()
+    render_warp_calibration_grid(raw_jpeg, corners=corners, save_path=grid_out)
+    warped_jpeg = warp.warp_jpeg(raw_jpeg)
+    result_out.parent.mkdir(parents=True, exist_ok=True)
+    result_out.write_bytes(warped_jpeg)
+    saved = save_floor_warp(warp, out_path)
+
+    daemon_resp: dict[str, Any] | None = None
+    if daemon_up:
+        daemon_resp = send_daemon_command(
+            {
+                "cmd": "set_warp",
+                "corners": [list(pt) for pt in corners],
+                "margin": margin,
+                "save": True,
+                "path": str(out_path),
+            },
+            socket_path=socket_path,
+        )
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "warp": warp.to_dict(),
+                "saved_path": str(saved),
+                "grid_path": str(grid_out),
+                "result_path": str(result_out),
+                "daemon_updated": bool(daemon_resp and daemon_resp.get("ok")),
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
 def _cmd_skill(args: argparse.Namespace) -> int:
     """Execute one standalone closed-loop motion skill via daemon (for Stages 3-4 bench testing)."""
     sub = args.skill_cmd
     if sub == "cancel":
         code, resp = _cmd_daemon_rpc({"cmd": "cancel_skill"}, socket_path=args.socket)
+        print(json.dumps(resp, indent=2))
+        return code
+    if sub == "locate":
+        code, resp = _cmd_daemon_rpc(
+            {"cmd": "seed_robot", "x": args.x, "y": args.y, "heading_deg": args.heading},
+            socket_path=args.socket,
+        )
         print(json.dumps(resp, indent=2))
         return code
 
@@ -519,7 +626,6 @@ def _cmd_skill(args: argparse.Namespace) -> int:
         "skill": skill_name,
         "args": skill_args,
         "marker_color": args.marker_color,
-        "obstacle_color": args.obstacle_color,
     }
     code, resp = _cmd_daemon_rpc(payload, socket_path=args.socket, timeout_s=20.0)
     print(json.dumps(resp, indent=2))
@@ -590,7 +696,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_cbench.add_argument("--seconds", type=float, default=5.0, help="Soak duration (default: 5s)")
     p_cbench.add_argument("--marker-color", choices=MARKER_CHOICES, default="yellow")
-    p_cbench.add_argument("--obstacle-color", choices=OBSTACLE_CHOICES, default="none")
 
     p_daemon = sub.add_parser(
         "daemon",
@@ -612,8 +717,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable persistent warm camera inside the daemon",
     )
+    p_daemon.add_argument(
+        "--no-warp",
+        action="store_true",
+        help="Disable automatic 4-point bird's-eye floor warp even if configured",
+    )
     p_daemon.add_argument("--marker-color", choices=MARKER_CHOICES, default="yellow")
-    p_daemon.add_argument("--obstacle-color", choices=OBSTACLE_CHOICES, default="none")
     p_daemon.add_argument("--max-move-s", type=float, default=1.5)
     p_daemon.add_argument("--max-weapon-s", type=float, default=1.5)
     p_daemon.add_argument("--settle-s", type=float, default=0.25)
@@ -664,7 +773,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional JPEG file to analyze (defaults to live camera frame)",
     )
     p_track.add_argument("--marker-color", choices=MARKER_CHOICES, default="yellow")
-    p_track.add_argument("--obstacle-color", choices=OBSTACLE_CHOICES, default="none")
     p_track.add_argument(
         "--hud-out",
         type=Path,
@@ -678,16 +786,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run exact 4-pulse floor/battery calibration (CW, CCW, safe straight out & back)",
     )
     p_cal.add_argument("--marker-color", choices=MARKER_CHOICES, default="yellow")
-    p_cal.add_argument("--obstacle-color", choices=OBSTACLE_CHOICES, default="none")
     p_cal.add_argument("--throttle", type=float, default=0.85)
     p_cal.add_argument("--steering", type=float, default=0.85)
+
+    p_warp = sub.add_parser(
+        "calibrate-warp",
+        help="Preview 0.1 coordinate grid or configure 4-point bird's-eye floor perspective warp",
+    )
+    p_warp.add_argument(
+        "--corners",
+        default=None,
+        help='Four normalized floor corners TL;TR;BR;BL (e.g. "0.18,0.22;0.82,0.22;0.94,0.88;0.06,0.88")',
+    )
+    p_warp.add_argument("--margin", type=float, default=0.08, help="Output border margin [0..0.35] (default: 0.08)")
+    p_warp.add_argument("--clear", action="store_true", help="Disable floor warp and remove saved warp file")
+    p_warp.add_argument("--out", type=Path, default=DEFAULT_WARP_PATH, help=f"Warp JSON path (default: {DEFAULT_WARP_PATH})")
+    p_warp.add_argument("--grid-out", type=Path, default=Path("/tmp/warp_grid.jpg"))
+    p_warp.add_argument("--result-out", type=Path, default=Path("/tmp/warp_result.jpg"))
 
     p_skill = sub.add_parser(
         "skill",
         help="Run a standalone local closed-loop motion skill on the daemon (no VLM)",
     )
     p_skill.add_argument("--marker-color", choices=MARKER_CHOICES, default="yellow")
-    p_skill.add_argument("--obstacle-color", choices=OBSTACLE_CHOICES, default="none")
     skill_sub = p_skill.add_subparsers(dest="skill_cmd", required=True)
 
     ps_tt = skill_sub.add_parser("turn-to", help="Closed-loop spot-turn to absolute HUD heading")
@@ -720,6 +841,11 @@ def build_parser() -> argparse.ArgumentParser:
     ps_wp.add_argument("--keepout", action="append", help="Keepout circle 'x,y,radius' (repeatable)")
     ps_wp.add_argument("--timeout", type=float, default=8.0)
 
+    ps_loc = skill_sub.add_parser("locate", help="Seed local tracker robot pose (x, y) & optional heading")
+    ps_loc.add_argument("--x", type=float, required=True, help="Robot X [0..1]")
+    ps_loc.add_argument("--y", type=float, required=True, help="Robot Y [0..1]")
+    ps_loc.add_argument("--heading", type=float, default=None, help="Optional heading deg [-180..180]")
+
     skill_sub.add_parser("cancel", help="Immediately cancel any running skill without ESTOP")
 
     p_live = sub.add_parser(
@@ -729,7 +855,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_live.add_argument(
         "--goal",
         required=True,
-        help="Natural-language mission goal (e.g. 'Drive in a smooth 360-degree circle around the blue hexapod without colliding or leaving the frame.')",
+        help="Natural-language mission goal (e.g. 'Drive around the center obstacle and park in the top-left corner without colliding or leaving the frame.')",
     )
     p_live.add_argument("--model", default=LIVE_MODEL, help=f"Live API model (default: {LIVE_MODEL})")
     p_live.add_argument("--fps", type=float, default=1.0, help="HUD video stream FPS (default: 1.0)")
@@ -746,7 +872,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Gemini Live thinking level (default: medium = background reasoning + NON_BLOCKING skills; minimal = lowest-latency BLOCKING)",
     )
     p_live.add_argument("--marker-color", choices=MARKER_CHOICES, default="yellow")
-    p_live.add_argument("--obstacle-color", choices=OBSTACLE_CHOICES, default="none")
     p_live.add_argument("--no-calibrate", action="store_true", help="Skip 4-pulse startup self-calibration")
     p_live.add_argument("--no-hud", action="store_true", help="Send raw frames without 640x480 HUD overlay")
     p_live.add_argument(
@@ -754,6 +879,27 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=DEFAULT_HUD_PATH,
         help=f"Path to continuously save latest HUD JPEG (default: {DEFAULT_HUD_PATH})",
+    )
+    p_live.add_argument(
+        "--pure-gemini",
+        action="store_true",
+        help="Teaching mode: expose ONLY turn_by + move_relative (pure Gemini visual loop, no closed-loop waypoints)",
+    )
+    p_live.add_argument(
+        "--hud-server",
+        action="store_true",
+        help="Serve live offline browser HUD dashboard (MJPEG stream, transcripts & controls)",
+    )
+    p_live.add_argument(
+        "--hud-port",
+        type=int,
+        default=8080,
+        help="Port for --hud-server dashboard (default: 8080)",
+    )
+    p_live.add_argument(
+        "--audio-out",
+        action="store_true",
+        help="Play Gemini Live 24 kHz voice commentary out the Pi speaker (via aplay/paplay/play)",
     )
 
     p_weapon = sub.add_parser(
@@ -807,7 +953,6 @@ def main(argv: list[str] | None = None) -> int:
             socket_path=args.socket,
             seconds=args.seconds,
             marker_color=args.marker_color,
-            obstacle_color=args.obstacle_color,
         )
     if args.command == "daemon":
         return _cmd_daemon(
@@ -820,8 +965,8 @@ def main(argv: list[str] | None = None) -> int:
             max_weapon_s=args.max_weapon_s,
             settle_s=args.settle_s,
             enable_camera=not args.no_camera,
+            enable_warp=not args.no_warp,
             marker_color=args.marker_color,
-            obstacle_color=args.obstacle_color,
         )
     if args.command == "move":
         code, resp = _cmd_daemon_rpc(
@@ -855,16 +1000,25 @@ def main(argv: list[str] | None = None) -> int:
             socket_path=args.socket,
             image_path=args.image,
             marker_color=args.marker_color,
-            obstacle_color=args.obstacle_color,
             hud_out=None if args.no_hud else args.hud_out,
         )
     if args.command == "calibrate":
         return _cmd_calibrate(
             socket_path=args.socket,
             marker_color=args.marker_color,
-            obstacle_color=args.obstacle_color,
             throttle=args.throttle,
             steering=args.steering,
+        )
+    if args.command == "calibrate-warp":
+        return _cmd_calibrate_warp(
+            config_path=args.config,
+            socket_path=args.socket,
+            corners_str=args.corners,
+            margin=args.margin,
+            clear=args.clear,
+            out_path=args.out,
+            grid_out=args.grid_out,
+            result_out=args.result_out,
         )
     if args.command == "skill":
         return _cmd_skill(args)
@@ -882,7 +1036,10 @@ def main(argv: list[str] | None = None) -> int:
             enable_hud=not args.no_hud,
             hud_path=None if args.no_hud else args.hud_out,
             marker_color=args.marker_color,
-            obstacle_color=args.obstacle_color,
+            pure_gemini=args.pure_gemini,
+            hud_server=args.hud_server,
+            hud_port=args.hud_port,
+            audio_out=args.audio_out,
         )
         return 0
     if args.command == "weapon":

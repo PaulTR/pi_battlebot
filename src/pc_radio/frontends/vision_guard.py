@@ -20,18 +20,23 @@ import io
 import math
 import shutil
 import subprocess
+import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Callable, Literal
 
 from pc_radio.frontends.camera import RawFrame
 
 MarkerColor = Literal["yellow", "orange", "green", "magenta", "cyan", "none"]
-ObstacleColor = Literal["none", "blue"]
-HeadingSource = Literal["front_marker", "motion_inferred", "propagated", "none"]
+HeadingSource = Literal[
+    "front_marker", "motion_inferred", "gemini_seeded", "propagated", "none"
+]
 
 TRACK_W = 160
 TRACK_H = 120
 DEFAULT_ASPECT = 0.75  # 4:3 camera (H / W)
+KEEPOUT_MASK_SCALE = 0.92
+MAX_FALLBACK_JUMP_ISO = 0.32
 
 # OpenCV HSV ranges (H: 0..179, S: 0..255, V: 0..255)
 _HSV_MARKER_RANGES: dict[str, tuple[int, int, int, int]] = {
@@ -206,12 +211,6 @@ def _is_marker_hsv(h: int, s: int, v: int, color: MarkerColor) -> bool:
     return h_min <= h <= h_max and s >= s_min and v >= v_min
 
 
-def _is_blue_obstacle_pixel(r: int, g: int, b: int, h: int, s: int, v: int) -> bool:
-    return (95 <= h <= 135 and s >= 55 and v >= 45) or (
-        b >= 60 and (b - r) >= 18 and (b - g) >= 4 and r < 180
-    )
-
-
 def _connected_components(points: list[tuple[int, int]]) -> list[list[tuple[int, int]]]:
     """8-connected components on a sparse pixel coordinate list (pure-Python fallback)."""
     remaining = set(points)
@@ -263,6 +262,387 @@ def _iso_cluster_radius(
 
 def _near_edge(x: float, y: float, border: float = 0.10) -> bool:
     return x < border or x > (1.0 - border) or y < border or y > (1.0 - border)
+
+
+def _normalize_keepouts(
+    raw: Sequence[Any] | None,
+) -> tuple[tuple[float, float, float], ...]:
+    """Normalize dicts, 3-tuples/lists, or KeepoutCircle-like objects into `(x, y, radius)` tuples."""
+    if not raw:
+        return ()
+    out: list[tuple[float, float, float]] = []
+    for item in raw:
+        try:
+            if isinstance(item, dict):
+                kx = float(item["x"])
+                ky = float(item["y"])
+                kr = float(item.get("radius", 0.12))
+            elif hasattr(item, "x") and hasattr(item, "y") and hasattr(item, "radius"):
+                kx = float(item.x)
+                ky = float(item.y)
+                kr = float(item.radius)
+            elif isinstance(item, (tuple, list)) and len(item) >= 3:
+                kx = float(item[0])
+                ky = float(item[1])
+                kr = float(item[2])
+            else:
+                continue
+        except (KeyError, TypeError, ValueError):
+            continue
+        out.append((kx, ky, max(0.01, min(0.48, kr))))
+    return tuple(out)
+
+
+def _build_keepout_pixel_set(
+    keepouts: Sequence[tuple[float, float, float]],
+    width: int,
+    height: int,
+    aspect: float,
+    scale: float = KEEPOUT_MASK_SCALE,
+) -> set[tuple[int, int]]:
+    """Pure-Python pixel mask for active keepout circles (tight `radius * scale` in isotropic units)."""
+    masked: set[tuple[int, int]] = set()
+    if not keepouts or width <= 0 or height <= 0:
+        return masked
+    safe_aspect = max(0.25, aspect)
+    for kx, ky, kr in keepouts:
+        r_eff = kr * scale
+        r_sq = r_eff * r_eff
+        x0 = max(0, int(math.floor((kx - r_eff) * width)) - 1)
+        x1 = min(width, int(math.ceil((kx + r_eff) * width)) + 1)
+        y0 = max(0, int(math.floor((ky - r_eff / safe_aspect) * height)) - 1)
+        y1 = min(height, int(math.ceil((ky + r_eff / safe_aspect) * height)) + 1)
+        for py in range(y0, y1):
+            dy = ((py + 0.5) / height - ky) * aspect
+            dy2 = dy * dy
+            if dy2 > r_sq:
+                continue
+            for px in range(x0, x1):
+                dx = (px + 0.5) / width - kx
+                if dx * dx + dy2 <= r_sq:
+                    masked.add((px, py))
+    return masked
+
+
+def _build_keepout_mask_np(
+    keepouts: Sequence[tuple[float, float, float]],
+    width: int,
+    height: int,
+    aspect: float,
+    scale: float = KEEPOUT_MASK_SCALE,
+) -> Any:
+    """Vectorized uint8 `(H, W)` keepout mask (`1` inside tight `radius * scale` isotropic circles)."""
+    import numpy as np  # type: ignore[import-not-found]
+
+    mask = np.zeros((height, width), dtype=np.uint8)
+    if not keepouts or width <= 0 or height <= 0:
+        return mask
+    xs_norm = (np.arange(width, dtype=np.float32) + 0.5) / width
+    ys_norm = (np.arange(height, dtype=np.float32) + 0.5) / height
+    for kx, ky, kr in keepouts:
+        r_eff = kr * scale
+        dx2 = (xs_norm - kx) ** 2
+        dy2 = ((ys_norm - ky) * aspect) ** 2
+        mask[(dy2[:, None] + dx2[None, :]) <= (r_eff * r_eff)] = 1
+    return mask
+
+
+def detect_motion_centroid_rgb(
+    before_rgb: bytes,
+    after_rgb: bytes,
+    width: int = TRACK_W,
+    height: int = TRACK_H,
+    *,
+    aspect: float | None = None,
+    expected_near: tuple[float, float] | None = None,
+    keepouts: Sequence[Any] = (),
+    diff_thresh: float = 24.0,
+    min_pixels: int | None = None,
+) -> tuple[float, float, float] | None:
+    """Pure-Python mean-normalized luma motion detector for zero-tape tracking.
+
+    Computes lighting-invariant luma absdiff between `before_rgb` and `after_rgb`, masks out
+    `keepouts` (using `radius * 0.92` in isotropic units), isolates newly occupied robot pixels
+    (rejecting the vacated ghost footprint at the old pose), and returns
+    `(new_x, new_y, motion_score)` or `None` if nothing moved.
+    """
+    total_px = width * height
+    if width <= 0 or height <= 0 or len(before_rgb) < total_px * 3 or len(after_rgb) < total_px * 3:
+        return None
+
+    eff_aspect = (height / width) if aspect is None else float(aspect)
+    eff_keepouts = _normalize_keepouts(keepouts)
+    keepout_set = _build_keepout_pixel_set(eff_keepouts, width, height, eff_aspect)
+
+    b_lumas = [0] * total_px
+    a_lumas = [0] * total_px
+    b_sum = 0
+    a_sum = 0
+    for idx in range(total_px):
+        base = idx * 3
+        bl = (77 * before_rgb[base] + 150 * before_rgb[base + 1] + 29 * before_rgb[base + 2]) >> 8
+        al = (77 * after_rgb[base] + 150 * after_rgb[base + 1] + 29 * after_rgb[base + 2]) >> 8
+        b_lumas[idx] = bl
+        a_lumas[idx] = al
+        b_sum += bl
+        a_sum += al
+
+    b_mean = b_sum / total_px
+    a_mean = a_sum / total_px
+    gain = (b_mean / a_mean) if a_mean > 8.0 else 1.0
+    b_med = sorted(b_lumas)[total_px // 2]
+    a_med = sorted(a_lumas)[total_px // 2]
+    b_med_norm = b_med - b_mean
+    a_med_norm = a_med - a_mean
+
+    changed_pts: list[tuple[int, int]] = []
+    arrival_pts: list[tuple[int, int]] = []
+    diff_map: dict[tuple[int, int], float] = {}
+
+    for y in range(height):
+        row_off = y * width
+        for x in range(width):
+            pt = (x, y)
+            if pt in keepout_set:
+                continue
+            idx = row_off + x
+            bl = b_lumas[idx]
+            al = a_lumas[idx]
+            bn = bl - b_mean
+            an = al - a_mean
+            # Immune to both additive ambient shifts and multiplicative UVC auto-exposure gain
+            ad_add = abs(an - bn)
+            ad_gain = abs(al * gain - bl)
+            ad = ad_add if ad_add < ad_gain else ad_gain
+            if ad >= diff_thresh:
+                changed_pts.append(pt)
+                diff_map[pt] = ad
+                after_dev = abs(an - a_med_norm)
+                before_dev = abs(bn - b_med_norm)
+                if after_dev > before_dev + 4.0:
+                    arrival_pts.append(pt)
+
+    eff_min_px = min_pixels if min_pixels is not None else max(8, total_px // 1600)
+
+    def _valid_comps(pts: list[tuple[int, int]]) -> list[list[tuple[int, int]]]:
+        if not pts:
+            return []
+        out: list[list[tuple[int, int]]] = []
+        for comp in _connected_components(pts):
+            cx, cy = _centroid(comp, width, height)
+            req_px = max(5, eff_min_px // 2) if _near_edge(cx, cy) else eff_min_px
+            if len(comp) >= req_px:
+                out.append(comp)
+        return out
+
+    used_arrival = True
+    candidates = _valid_comps(arrival_pts)
+    if not candidates:
+        used_arrival = False
+        candidates = _valid_comps(changed_pts)
+    if not candidates:
+        return None
+
+    best_comp: list[tuple[int, int]] | None = None
+    best_cx = 0.0
+    best_cy = 0.0
+    best_score = -1.0
+    for comp in candidates[:12]:
+        cx, cy = _centroid(comp, width, height)
+        area = len(comp)
+        mean_diff = sum(diff_map[p] for p in comp) / area
+        if expected_near is not None:
+            d_near = iso_dist(cx, cy, expected_near[0], expected_near[1], eff_aspect)
+            if d_near > 0.42:
+                continue
+            score = (area * mean_diff) / (1.0 + (d_near / 0.16) ** 2)
+        else:
+            score = area * mean_diff
+        if score > best_score:
+            best_score = score
+            best_comp = comp
+            best_cx = cx
+            best_cy = cy
+
+    if best_comp is None:
+        return None
+
+    # Refine small-step crescent centroid using the connected after-foreground blob overlapping arrival
+    if used_arrival:
+        max_fg = min(int(0.10 * total_px), max(260, len(best_comp) * 5))
+        fg_visited: set[tuple[int, int]] = set(best_comp)
+        stack = list(best_comp)
+        overflow = False
+        while stack:
+            px, py = stack.pop()
+            for dy in (-1, 0, 1):
+                ny = py + dy
+                if not (0 <= ny < height):
+                    continue
+                row_off = ny * width
+                for dx in (-1, 0, 1):
+                    if dx == 0 and dy == 0:
+                        continue
+                    nx = px + dx
+                    if not (0 <= nx < width):
+                        continue
+                    nb = (nx, ny)
+                    if nb in fg_visited or nb in keepout_set:
+                        continue
+                    if abs(a_lumas[row_off + nx] - a_med) >= 28:
+                        fg_visited.add(nb)
+                        if len(fg_visited) > max_fg:
+                            overflow = True
+                            stack.clear()
+                            break
+                        stack.append(nb)
+                if overflow:
+                    break
+        if not overflow and len(fg_visited) >= len(best_comp):
+            fg_pts = list(fg_visited)
+            fx, fy = _centroid(fg_pts, width, height)
+            if iso_dist(fx, fy, best_cx, best_cy, eff_aspect) <= 0.08:
+                best_cx, best_cy = fx, fy
+
+    best_mean_diff = sum(diff_map[p] for p in best_comp) / len(best_comp)
+    motion_score = min(1.0, (len(best_comp) / 60.0) * min(1.0, best_mean_diff / 45.0))
+    return (round(best_cx, 4), round(best_cy, 4), round(motion_score, 4))
+
+
+def _detect_motion_centroid_bgr(
+    before_bgr: Any,
+    after_bgr: Any,
+    *,
+    aspect: float | None = None,
+    expected_near: tuple[float, float] | None = None,
+    keepouts: Sequence[tuple[float, float, float]] = (),
+    diff_thresh: float = 24.0,
+    min_pixels: int | None = None,
+) -> tuple[float, float, float] | None:
+    """Fast vectorized OpenCV/NumPy mean-normalized luma motion detector (<1.5 ms on Pi 3B)."""
+    import cv2  # type: ignore[import-not-found]
+    import numpy as np  # type: ignore[import-not-found]
+
+    orig_h, orig_w = int(after_bgr.shape[0]), int(after_bgr.shape[1])
+    if orig_w <= 0 or orig_h <= 0:
+        return None
+    eff_aspect = (orig_h / orig_w) if aspect is None else float(aspect)
+
+    w, h = TRACK_W, TRACK_H
+    b_small = (
+        cv2.resize(before_bgr, (w, h), interpolation=cv2.INTER_AREA)
+        if (before_bgr.shape[1] != w or before_bgr.shape[0] != h)
+        else before_bgr
+    )
+    a_small = (
+        cv2.resize(after_bgr, (w, h), interpolation=cv2.INTER_AREA)
+        if (orig_w != w or orig_h != h)
+        else after_bgr
+    )
+
+    b_gray = cv2.cvtColor(b_small, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    a_gray = cv2.cvtColor(a_small, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    b_mean = float(b_gray.mean())
+    a_mean = float(a_gray.mean())
+    gain = (b_mean / a_mean) if a_mean > 8.0 else 1.0
+    b_norm = b_gray - b_mean
+    a_norm = a_gray - a_mean
+    a_med = float(np.median(a_gray))
+    b_med_norm = float(np.median(b_norm))
+    a_med_norm = float(np.median(a_norm))
+
+    abs_diff = np.minimum(np.abs(a_norm - b_norm), np.abs(a_gray * gain - b_gray))
+    keepout_mask = _build_keepout_mask_np(keepouts, w, h, eff_aspect)
+    if keepouts:
+        abs_diff = np.where(keepout_mask > 0, 0.0, abs_diff)
+
+    changed_bin = (abs_diff >= diff_thresh).astype(np.uint8)
+    arrival_bin = (
+        (abs_diff >= diff_thresh)
+        & (np.abs(a_norm - a_med_norm) > np.abs(b_norm - b_med_norm) + 4.0)
+    ).astype(np.uint8)
+
+    eff_min_px = min_pixels if min_pixels is not None else max(8, (w * h) // 1600)
+
+    def _pick_best(
+        bin_mask: Any,
+    ) -> tuple[int, Any, Any, float, float, int, float] | None:
+        num_l, labels, stats, centroids = cv2.connectedComponentsWithStats(
+            bin_mask, connectivity=8
+        )
+        if num_l <= 1:
+            return None
+        order = np.argsort(stats[1:, cv2.CC_STAT_AREA])[::-1][:12] + 1
+        best: tuple[int, Any, Any, float, float, int, float] | None = None
+        best_score = -1.0
+        for lbl_raw in order:
+            lbl = int(lbl_raw)
+            area = int(stats[lbl, cv2.CC_STAT_AREA])
+            cx = float(centroids[lbl][0] + 0.5) / w
+            cy = float(centroids[lbl][1] + 0.5) / h
+            req_px = max(5, eff_min_px // 2) if _near_edge(cx, cy) else eff_min_px
+            if area < req_px:
+                continue
+            mean_diff = float(abs_diff[labels == lbl].mean())
+            if expected_near is not None:
+                d_near = iso_dist(cx, cy, expected_near[0], expected_near[1], eff_aspect)
+                if d_near > 0.42:
+                    continue
+                score = (area * mean_diff) / (1.0 + (d_near / 0.16) ** 2)
+            else:
+                score = area * mean_diff
+            if score > best_score:
+                best_score = score
+                best = (lbl, labels, stats, cx, cy, area, mean_diff)
+        return best
+
+    used_arrival = True
+    chosen = _pick_best(arrival_bin)
+    if chosen is None:
+        used_arrival = False
+        chosen = _pick_best(changed_bin)
+    if chosen is None:
+        return None
+
+    best_lbl, labels, stats, best_cx, best_cy, best_area, best_mean_diff = chosen
+
+    if used_arrival:
+        x0 = max(0, int(stats[best_lbl, cv2.CC_STAT_LEFT]) - 24)
+        y0 = max(0, int(stats[best_lbl, cv2.CC_STAT_TOP]) - 24)
+        x1 = min(w, int(stats[best_lbl, cv2.CC_STAT_LEFT] + stats[best_lbl, cv2.CC_STAT_WIDTH]) + 24)
+        y1 = min(h, int(stats[best_lbl, cv2.CC_STAT_TOP] + stats[best_lbl, cv2.CC_STAT_HEIGHT]) + 24)
+        arr_crop = labels[y0:y1, x0:x1] == best_lbl
+        fg_crop = (
+            (np.abs(a_gray[y0:y1, x0:x1] - a_med) >= 28.0) & (keepout_mask[y0:y1, x0:x1] == 0)
+        ) | arr_crop
+        num_fg, fg_labels, fg_stats, fg_centroids = cv2.connectedComponentsWithStats(
+            fg_crop.astype(np.uint8), connectivity=8
+        )
+        if num_fg > 1:
+            overlap_lbls = np.unique(fg_labels[arr_crop])
+            overlap_lbls = overlap_lbls[overlap_lbls > 0]
+            if len(overlap_lbls) > 0:
+                fg_lbl = int(overlap_lbls[np.argmax(fg_stats[overlap_lbls, cv2.CC_STAT_AREA])])
+                fg_area = int(fg_stats[fg_lbl, cv2.CC_STAT_AREA])
+                max_fg = min(int(0.10 * w * h), max(260, best_area * 5))
+                if best_area <= fg_area <= max_fg:
+                    fx = (float(fg_centroids[fg_lbl][0]) + x0 + 0.5) / w
+                    fy = (float(fg_centroids[fg_lbl][1]) + y0 + 0.5) / h
+                    if iso_dist(fx, fy, best_cx, best_cy, eff_aspect) <= 0.08:
+                        best_cx, best_cy = fx, fy
+
+    motion_score = min(1.0, (best_area / 60.0) * min(1.0, best_mean_diff / 45.0))
+    return (round(best_cx, 4), round(best_cy, 4), round(motion_score, 4))
+
+
+@dataclass(frozen=True)
+class RobotSeed:
+    """External (e.g. Gemini VLM) or motion-verified robot pose seed in normalized `[0..1]` coords."""
+
+    x: float
+    y: float
+    heading_deg: float | None = None
+    timestamp_s: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -346,29 +726,164 @@ class ArenaTracker:
     Key design guarantees:
       * Isotropic 4:3 angles and distances (`atan2(dy * H/W, dx)`).
       * Full border scanning (no 2-px crop) + relaxed edge thresholds so robots near `x=0.04` stay locked.
-      * Task-agnostic by default (`obstacle_color="none"`). When `obstacle_color="blue"` is enabled,
-        uses a tight dilated obstacle pixel mask + interior fill instead of a giant exclusion circle,
-        so close-orbit yellow tape is never erased!
+      * 100% obstacle- and task-agnostic: excludes dynamic Gemini `keepout_circles` (`radius * 0.92`),
+        enforces temporal continuity gating (`last_robot_pos` / `RobotSeed`), and supports
+        lighting-invariant motion-delta verification (`observe_motion_delta`) for zero-tape runs.
     """
 
     def __init__(
         self,
         marker_color: MarkerColor = "yellow",
-        obstacle_color: ObstacleColor = "none",
+        *,
+        keepout_circles: Sequence[Any] = (),
     ) -> None:
         self.marker_color: MarkerColor = marker_color
-        self.obstacle_color: ObstacleColor = obstacle_color
+        self._keepout_circles: tuple[tuple[float, float, float], ...] = ()
+        self.set_keepouts(keepout_circles)
+        self._robot_seed: RobotSeed | None = None
+        self._last_robot_pos: tuple[float, float] | None = None
+        self._last_robot_ts: float = 0.0
 
-    def observe_frame(self, frame: RawFrame) -> ArenaObservation | None:
+    @property
+    def keepout_circles(self) -> tuple[tuple[float, float, float], ...]:
+        return self._keepout_circles
+
+    def set_keepouts(self, keepouts: Sequence[Any] | None) -> None:
+        """Set active obstacle keepout circles excluded from dark fallback and stray highlights."""
+        self._keepout_circles = _normalize_keepouts(keepouts)
+
+    def clear_keepouts(self) -> None:
+        """Clear all active keepout circles."""
+        self._keepout_circles = ()
+
+    @property
+    def robot_seed(self) -> RobotSeed | None:
+        return self._robot_seed
+
+    @property
+    def last_robot_pos(self) -> tuple[float, float] | None:
+        return self._last_robot_pos
+
+    @last_robot_pos.setter
+    def last_robot_pos(self, pos: tuple[float, float] | None) -> None:
+        if pos is None:
+            self._last_robot_pos = None
+            self._last_robot_ts = 0.0
+        else:
+            self._last_robot_pos = (
+                max(0.0, min(1.0, float(pos[0]))),
+                max(0.0, min(1.0, float(pos[1]))),
+            )
+            self._last_robot_ts = time.monotonic()
+
+    def set_robot_seed(
+        self,
+        x: float,
+        y: float,
+        heading_deg: float | None = None,
+        *,
+        timestamp_s: float | None = None,
+    ) -> RobotSeed:
+        """Seed expected robot pose (e.g. from Gemini VLM) to anchor temporal continuity gating."""
+        sx = round(max(0.0, min(1.0, float(x))), 4)
+        sy = round(max(0.0, min(1.0, float(y))), 4)
+        sh = round(wrap_angle_deg(float(heading_deg)), 1) if heading_deg is not None else None
+        ts = time.monotonic() if timestamp_s is None else float(timestamp_s)
+        seed = RobotSeed(x=sx, y=sy, heading_deg=sh, timestamp_s=ts)
+        self._robot_seed = seed
+        self._last_robot_pos = (sx, sy)
+        self._last_robot_ts = ts
+        return seed
+
+    def clear_seed(self) -> None:
+        """Clear both the explicit robot seed and temporal continuity anchor."""
+        self._robot_seed = None
+        self._last_robot_pos = None
+        self._last_robot_ts = 0.0
+
+    def observe_motion_delta(
+        self,
+        before_frame: RawFrame,
+        after_frame: RawFrame,
+        *,
+        aspect: float = DEFAULT_ASPECT,
+        expected_near: tuple[float, float] | None = None,
+        keepouts: Sequence[Any] = (),
+    ) -> tuple[float, float, float] | None:
+        """Detect the moved robot centroid `(new_x, new_y, motion_score)` between two settled frames."""
+        eff_keepouts = _normalize_keepouts(keepouts) if keepouts else self._keepout_circles
+        eff_near = expected_near if expected_near is not None else self._last_robot_pos
+
+        result: tuple[float, float, float] | None = None
+        if before_frame.bgr is not None and after_frame.bgr is not None:
+            result = _detect_motion_centroid_bgr(
+                before_frame.bgr,
+                after_frame.bgr,
+                aspect=aspect,
+                expected_near=eff_near,
+                keepouts=eff_keepouts,
+            )
+        elif before_frame.jpeg is not None and after_frame.jpeg is not None:
+            cv_handled = False
+            try:
+                import cv2  # type: ignore[import-not-found]
+                import numpy as np  # type: ignore[import-not-found]
+
+                b_bgr = cv2.imdecode(
+                    np.frombuffer(before_frame.jpeg, dtype=np.uint8), cv2.IMREAD_COLOR
+                )
+                a_bgr = cv2.imdecode(
+                    np.frombuffer(after_frame.jpeg, dtype=np.uint8), cv2.IMREAD_COLOR
+                )
+                if b_bgr is not None and a_bgr is not None:
+                    cv_handled = True
+                    result = _detect_motion_centroid_bgr(
+                        b_bgr,
+                        a_bgr,
+                        aspect=aspect,
+                        expected_near=eff_near,
+                        keepouts=eff_keepouts,
+                    )
+            except Exception:
+                cv_handled = False
+            if not cv_handled:
+                b_rgb = decode_jpeg_to_rgb(before_frame.jpeg, TRACK_W, TRACK_H)
+                a_rgb = decode_jpeg_to_rgb(after_frame.jpeg, TRACK_W, TRACK_H)
+                if b_rgb is not None and a_rgb is not None:
+                    result = detect_motion_centroid_rgb(
+                        b_rgb,
+                        a_rgb,
+                        TRACK_W,
+                        TRACK_H,
+                        aspect=aspect,
+                        expected_near=eff_near,
+                        keepouts=eff_keepouts,
+                    )
+
+        if result is not None:
+            self._last_robot_pos = (result[0], result[1])
+            self._last_robot_ts = time.monotonic()
+        return result
+
+    def observe_frame(
+        self,
+        frame: RawFrame,
+        *,
+        keepouts: Sequence[Any] | None = None,
+    ) -> ArenaObservation | None:
         """Observe directly from a `RawFrame` (zero-copy BGR fast path when OpenCV is active)."""
         if frame.bgr is not None:
-            return self.observe_bgr(frame.bgr, frame_age_ms=frame.age_ms)
+            return self.observe_bgr(frame.bgr, frame_age_ms=frame.age_ms, keepouts=keepouts)
         if frame.jpeg is not None:
-            return self.observe_jpeg(frame.jpeg, frame_age_ms=frame.age_ms)
+            return self.observe_jpeg(frame.jpeg, frame_age_ms=frame.age_ms, keepouts=keepouts)
         return None
 
     def observe_jpeg(
-        self, jpeg_bytes: bytes, *, frame_age_ms: float = 0.0
+        self,
+        jpeg_bytes: bytes,
+        *,
+        frame_age_ms: float = 0.0,
+        keepouts: Sequence[Any] | None = None,
     ) -> ArenaObservation | None:
         try:
             import cv2  # type: ignore[import-not-found]
@@ -377,17 +892,23 @@ class ArenaTracker:
             arr = np.frombuffer(jpeg_bytes, dtype=np.uint8)
             bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
             if bgr is not None:
-                return self.observe_bgr(bgr, frame_age_ms=frame_age_ms)
+                return self.observe_bgr(bgr, frame_age_ms=frame_age_ms, keepouts=keepouts)
         except Exception:
             pass
 
         raw = decode_jpeg_to_rgb(jpeg_bytes, TRACK_W, TRACK_H)
         if raw is None:
             return None
-        return self.observe_rgb(raw, TRACK_W, TRACK_H, frame_age_ms=frame_age_ms)
+        return self.observe_rgb(
+            raw, TRACK_W, TRACK_H, frame_age_ms=frame_age_ms, keepouts=keepouts
+        )
 
     def observe_bgr(
-        self, bgr: Any, *, frame_age_ms: float = 0.0
+        self,
+        bgr: Any,
+        *,
+        frame_age_ms: float = 0.0,
+        keepouts: Sequence[Any] | None = None,
     ) -> ArenaObservation:
         """Fast vectorized OpenCV/NumPy tracker (<5 ms on Raspberry Pi 3B)."""
         import cv2  # type: ignore[import-not-found]
@@ -395,6 +916,10 @@ class ArenaTracker:
 
         orig_h, orig_w = int(bgr.shape[0]), int(bgr.shape[1])
         aspect = (orig_h / orig_w) if orig_w > 0 else DEFAULT_ASPECT
+        eff_keepouts = (
+            self._keepout_circles if keepouts is None else _normalize_keepouts(keepouts)
+        )
+        anchor = self._last_robot_pos
 
         w, h = TRACK_W, TRACK_H
         small = (
@@ -406,70 +931,40 @@ class ArenaTracker:
         hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
         med_luma = int(np.median(gray))
 
-        # 1) Optional blue obstacle detection + tight pixel-level interior mask (NOT a giant circle!)
-        obs_detected = False
-        ox: float | None = None
-        oy: float | None = None
-        obs_radius = 0.0
-        obs_px = 0
-        obs_mask = np.zeros((h, w), dtype=np.uint8)
+        # 1) Active keepout mask (any obstacle color/shape supplied dynamically by Gemini)
+        keepout_mask = _build_keepout_mask_np(eff_keepouts, w, h, aspect)
 
-        if self.obstacle_color == "blue":
-            b_ch = small[:, :, 0].astype(np.int16)
-            g_ch = small[:, :, 1].astype(np.int16)
-            r_ch = small[:, :, 2].astype(np.int16)
-            blue_hsv = (
-                (hsv[:, :, 0] >= 95)
-                & (hsv[:, :, 0] <= 135)
-                & (hsv[:, :, 1] >= 55)
-                & (hsv[:, :, 2] >= 45)
-            )
-            blue_rgb = (b_ch >= 60) & ((b_ch - r_ch) >= 18) & ((b_ch - g_ch) >= 4) & (r_ch < 180)
-            blue_bin = (blue_hsv | blue_rgb).astype(np.uint8)
-
-            num_lbl, labels, stats, centroids = cv2.connectedComponentsWithStats(
-                blue_bin, connectivity=8
-            )
-            if num_lbl > 1:
-                areas = stats[1:, cv2.CC_STAT_AREA]
-                main_idx = int(np.argmax(areas)) + 1
-                if int(stats[main_idx, cv2.CC_STAT_AREA]) >= 8:
-                    seed_x = float(centroids[main_idx][0] + 0.5) / w
-                    seed_y = float(centroids[main_idx][1] + 0.5) / h
-                    keep_mask = labels == main_idx
-                    for lbl in range(1, num_lbl):
-                        if lbl == main_idx or int(stats[lbl, cv2.CC_STAT_AREA]) < 4:
-                            continue
-                        cx = float(centroids[lbl][0] + 0.5) / w
-                        cy = float(centroids[lbl][1] + 0.5) / h
-                        if iso_dist(cx, cy, seed_x, seed_y, aspect) <= 0.28:
-                            keep_mask |= labels == lbl
-                    ys, xs = np.nonzero(keep_mask)
-                    obs_px = int(len(xs))
-                    if obs_px >= 8:
-                        obs_detected = True
-                        ox = float((xs.mean() + 0.5) / w)
-                        oy = float((ys.mean() + 0.5) / h)
-                        dx_arr = (xs + 0.5) / w - ox
-                        dy_arr = ((ys + 0.5) / h - oy) * aspect
-                        dists = np.sort(np.hypot(dx_arr, dy_arr))
-                        obs_radius = max(0.09, float(dists[int(0.85 * (len(dists) - 1))]))
-                        # Close internal hexapod body electronics + 3 px tight dilation (~1.8% width)
-                        raw_obs = keep_mask.astype(np.uint8)
-                        close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
-                        dil_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-                        obs_mask = cv2.dilate(
-                            cv2.morphologyEx(raw_obs, cv2.MORPH_CLOSE, close_k), dil_k
-                        )
-
-        # 2) Dark chassis pixels across FULL frame (no 2-px border crop!) outside tight obstacle mask
+        # 2) Dark chassis pixels across FULL frame outside keepout masks
         dark_thresh = max(28, med_luma - 38)
         dark_all = (gray < dark_thresh).astype(np.uint8)
         dark_outside_obs = (
-            dark_all & (1 - obs_mask) if obs_detected else dark_all
-        ).astype(np.uint8)
+            (dark_all & (1 - keepout_mask)).astype(np.uint8)
+            if eff_keepouts
+            else dark_all
+        )
 
-        # 3) Front tape marker detection via HSV
+        # Extract candidate dark chassis blobs once for both anchor anti-hijack & markerless fallback
+        dark_candidates: list[tuple[float, float, int]] = []
+        num_d_all, _, d_all_stats, d_all_centroids = cv2.connectedComponentsWithStats(
+            dark_outside_obs, connectivity=8
+        )
+        if num_d_all > 1:
+            d_order = np.argsort(d_all_stats[1:, cv2.CC_STAT_AREA])[::-1][:20] + 1
+            for lbl in d_order:
+                area = int(d_all_stats[lbl, cv2.CC_STAT_AREA])
+                bx = (float(d_all_centroids[lbl][0]) + 0.5) / w
+                by = (float(d_all_centroids[lbl][1]) + 0.5) / h
+                d_anc = iso_dist(bx, by, anchor[0], anchor[1], aspect) if anchor is not None else None
+                if _near_edge(bx, by):
+                    min_px = 8
+                elif d_anc is not None and d_anc <= 0.18:
+                    min_px = max(12, (w * h) // 1000)
+                else:
+                    min_px = max(16, (w * h) // 500)
+                if area >= min_px:
+                    dark_candidates.append((bx, by, area))
+
+        # 3) Front tape marker detection via HSV (with keepout exclusion & continuity gating)
         marker_detected = False
         mx: float | None = None
         my: float | None = None
@@ -484,7 +979,7 @@ class ArenaTracker:
                 & (hsv[:, :, 1] >= s_min)
                 & (hsv[:, :, 2] >= v_min)
             ).astype(np.uint8)
-            num_m, m_labels, m_stats, m_centroids = cv2.connectedComponentsWithStats(
+            num_m, _, m_stats, m_centroids = cv2.connectedComponentsWithStats(
                 m_bin, connectivity=8
             )
             if num_m > 1:
@@ -502,12 +997,14 @@ class ArenaTracker:
                     cy = (cy_px + 0.5) / h
                     px_i = min(w - 1, max(0, int(round(cx_px))))
                     py_i = min(h - 1, max(0, int(round(cy_px))))
-                    # Ignore tiny stray highlights directly inside the obstacle mask
-                    if obs_detected and obs_mask[py_i, px_i] and area < 20:
+                    in_keepout = bool(eff_keepouts and keepout_mask[py_i, px_i])
+                    if in_keepout and area < 45:
                         continue
                     x0, x1 = max(0, px_i - win), min(w, px_i + win + 1)
                     y0, y1 = max(0, py_i - win), min(h, py_i + win + 1)
                     nearby_dark = int(dark_outside_obs[y0:y1, x0:x1].sum())
+                    if in_keepout and nearby_dark < 8:
+                        continue
                     edge = _near_edge(cx, cy)
                     if edge:
                         if nearby_dark < 2 and area < 4:
@@ -515,11 +1012,28 @@ class ArenaTracker:
                     else:
                         if nearby_dark < 5 and area < 12:
                             continue
-                    score = area * (1.0 + 0.10 * min(nearby_dark, 120))
+                    base_score = area * (1.0 + 0.10 * min(nearby_dark, 120))
+                    if base_score < 2.0:
+                        continue
+                    prox = 1.0
+                    if anchor is not None:
+                        d_anc = iso_dist(cx, cy, anchor[0], anchor[1], aspect)
+                        if d_anc > 0.185:
+                            has_distinct_anchor_dark = any(
+                                iso_dist(bx, by, anchor[0], anchor[1], aspect) <= 0.14
+                                and iso_dist(bx, by, cx, cy, aspect) > 0.10
+                                for bx, by, _ in dark_candidates
+                            )
+                            if has_distinct_anchor_dark:
+                                continue
+                            if d_anc > MAX_FALLBACK_JUMP_ISO and (area < 10 or nearby_dark < 10):
+                                continue
+                        prox = 1.0 / (1.0 + (d_anc / 0.16) ** 2)
+                    score = base_score * prox
                     if score > best_score:
                         best_score = score
                         best_lbl = int(lbl)
-                if best_lbl is not None and best_score >= 2.0:
+                if best_lbl is not None:
                     marker_detected = True
                     mx = float((m_centroids[best_lbl][0] + 0.5) / w)
                     my = float((m_centroids[best_lbl][1] + 0.5) / h)
@@ -562,25 +1076,40 @@ class ArenaTracker:
                 if dist >= 0.006:
                     heading_deg = round(iso_angle_deg(mx - bx, my - by, aspect), 1)
                     heading_source = "front_marker"
+            elif anchor is not None and iso_dist(mx, my, anchor[0], anchor[1], aspect) > MAX_FALLBACK_JUMP_ISO:
+                # Reject distant marker-only jump without a verified local dark chassis
+                marker_detected = False
+                mx = None
+                my = None
+                marker_px = 0
             else:
                 rx, ry = mx, my
                 robot_detected = True
-        else:
-            num_d, _, d_stats, d_centroids = cv2.connectedComponentsWithStats(
-                dark_outside_obs, connectivity=8
-            )
-            if num_d > 1:
-                order = np.argsort(d_stats[1:, cv2.CC_STAT_AREA])[::-1] + 1
-                for lbl in order[:5]:
-                    area = int(d_stats[lbl, cv2.CC_STAT_AREA])
-                    bx = (float(d_centroids[lbl][0]) + 0.5) / w
-                    by = (float(d_centroids[lbl][1]) + 0.5) / h
-                    min_px = 8 if _near_edge(bx, by) else max(16, (w * h) // 500)
-                    if area >= min_px:
-                        rx, ry = bx, by
-                        chassis_px = area
-                        robot_detected = True
-                        break
+
+        if not robot_detected and dark_candidates:
+            if anchor is not None:
+                near_candidates = [
+                    (iso_dist(bx, by, anchor[0], anchor[1], aspect), bx, by, area)
+                    for bx, by, area in dark_candidates
+                ]
+                near_candidates = [c for c in near_candidates if c[0] <= MAX_FALLBACK_JUMP_ISO]
+                if near_candidates:
+                    _, bx, by, area = min(
+                        near_candidates,
+                        key=lambda c: c[0] - 0.005 * min(1.0, c[3] / 120.0),
+                    )
+                    rx, ry = bx, by
+                    chassis_px = area
+                    robot_detected = True
+            else:
+                bx, by, area = dark_candidates[0]
+                rx, ry = bx, by
+                chassis_px = area
+                robot_detected = True
+
+        if robot_detected and rx is not None and ry is not None:
+            self._last_robot_pos = (round(rx, 4), round(ry, 4))
+            self._last_robot_ts = time.monotonic()
 
         return ArenaObservation(
             robot_detected=robot_detected,
@@ -593,11 +1122,6 @@ class ArenaTracker:
             chassis_pixels=chassis_px,
             heading_deg=heading_deg,
             heading_source=heading_source,
-            obstacle_detected=obs_detected,
-            obstacle_x=round(ox, 4) if ox is not None else None,
-            obstacle_y=round(oy, 4) if oy is not None else None,
-            obstacle_radius=round(obs_radius, 4),
-            obstacle_pixels=obs_px,
             median_luma=med_luma,
             aspect_ratio=round(aspect, 4),
             frame_age_ms=round(frame_age_ms, 1),
@@ -610,15 +1134,18 @@ class ArenaTracker:
         height: int = TRACK_H,
         *,
         frame_age_ms: float = 0.0,
+        keepouts: Sequence[Any] | None = None,
     ) -> ArenaObservation:
-        """Pure-Python tracker with exact HSV, isotropic 4:3 math, full-border scan, and tight obstacle mask."""
+        """Pure-Python tracker with exact HSV, isotropic 4:3 math, keepout masking, and temporal continuity."""
         aspect = (height / width) if width > 0 else DEFAULT_ASPECT
+        eff_keepouts = (
+            self._keepout_circles if keepouts is None else _normalize_keepouts(keepouts)
+        )
+        anchor = self._last_robot_pos
+
         total_px = width * height
         lumas = [0] * total_px
-        blue_pts: list[tuple[int, int]] = []
         marker_pts: list[tuple[int, int]] = []
-
-        detect_blue = self.obstacle_color == "blue"
         detect_marker = self.marker_color != "none"
 
         for y in range(height):
@@ -628,74 +1155,17 @@ class ArenaTracker:
                 base = idx * 3
                 r, g, b = rgb[base], rgb[base + 1], rgb[base + 2]
                 lumas[idx] = (77 * r + 150 * g + 29 * b) >> 8
-                if detect_blue or detect_marker:
+                if detect_marker:
                     h_v, s_v, v_v = _rgb_to_cv_hsv(r, g, b)
-                    if detect_blue and _is_blue_obstacle_pixel(r, g, b, h_v, s_v, v_v):
-                        blue_pts.append((x, y))
-                    if detect_marker and _is_marker_hsv(h_v, s_v, v_v, self.marker_color):
+                    if _is_marker_hsv(h_v, s_v, v_v, self.marker_color):
                         marker_pts.append((x, y))
 
         med_luma = sorted(lumas)[total_px // 2]
 
-        # 1) Optional blue obstacle + tight scanline interior fill & 3-px pixel dilation
-        obs_detected = False
-        ox: float | None = None
-        oy: float | None = None
-        obs_radius = 0.0
-        obs_px = 0
-        obs_pixel_mask: set[tuple[int, int]] = set()
+        # 1) Active keepout pixel mask (task-agnostic, supplied dynamically by Gemini)
+        keepout_pixel_mask = _build_keepout_pixel_set(eff_keepouts, width, height, aspect)
 
-        if detect_blue:
-            blue_comps = _connected_components(blue_pts)
-            if blue_comps and len(blue_comps[0]) >= 8:
-                seed_x, seed_y = _centroid(blue_comps[0], width, height)
-                merged_blue = list(blue_comps[0])
-                for comp in blue_comps[1:]:
-                    if len(comp) < 4:
-                        continue
-                    cx, cy = _centroid(comp, width, height)
-                    if iso_dist(cx, cy, seed_x, seed_y, aspect) <= 0.28:
-                        merged_blue.extend(comp)
-                obs_detected = True
-                ox, oy = _centroid(merged_blue, width, height)
-                obs_radius = max(
-                    0.09, _iso_cluster_radius(merged_blue, ox, oy, width, height, aspect)
-                )
-                obs_px = len(merged_blue)
-                # Fill interior between blue pixels (row-span ∩ col-span) + 3-px dilation
-                row_spans: dict[int, list[int]] = {}
-                col_spans: dict[int, list[int]] = {}
-                for bx_p, by_p in merged_blue:
-                    if by_p not in row_spans:
-                        row_spans[by_p] = [bx_p, bx_p]
-                    else:
-                        row_spans[by_p][0] = min(row_spans[by_p][0], bx_p)
-                        row_spans[by_p][1] = max(row_spans[by_p][1], bx_p)
-                    if bx_p not in col_spans:
-                        col_spans[bx_p] = [by_p, by_p]
-                    else:
-                        col_spans[bx_p][0] = min(col_spans[bx_p][0], by_p)
-                        col_spans[bx_p][1] = max(col_spans[bx_p][1], by_p)
-
-                core_obs = set(merged_blue)
-                for by_p, (x_lo, x_hi) in row_spans.items():
-                    for bx_p in range(x_lo, x_hi + 1):
-                        cs = col_spans.get(bx_p)
-                        if cs is not None and cs[0] <= by_p <= cs[1]:
-                            core_obs.add((bx_p, by_p))
-                for bx_p, by_p in core_obs:
-                    for dy_p in range(-3, 4):
-                        ny = by_p + dy_p
-                        if not (0 <= ny < height):
-                            continue
-                        for dx_p in range(-3, 4):
-                            if dx_p * dx_p + dy_p * dy_p > 10:
-                                continue
-                            nx = bx_p + dx_p
-                            if 0 <= nx < width:
-                                obs_pixel_mask.add((nx, ny))
-
-        # 2) Dark chassis pixels across FULL frame (0..width, 0..height) outside tight obstacle mask
+        # 2) Dark chassis pixels across FULL frame outside keepout masks
         dark_thresh = max(28, med_luma - 38)
         dark_outside_set: set[tuple[int, int]] = set()
         dark_outside_list: list[tuple[int, int]] = []
@@ -704,11 +1174,26 @@ class ArenaTracker:
             for x in range(width):
                 if lumas[row_off + x] < dark_thresh:
                     pt = (x, y)
-                    if not obs_detected or pt not in obs_pixel_mask:
+                    if pt not in keepout_pixel_mask:
                         dark_outside_set.add(pt)
                         dark_outside_list.append(pt)
 
-        # 3) Front tape marker detection
+        # Extract candidate dark chassis blobs once for both anchor anti-hijack & markerless fallback
+        dark_candidates: list[tuple[float, float, int]] = []
+        for dc in _connected_components(dark_outside_list)[:20]:
+            bx, by = _centroid(dc, width, height)
+            area = len(dc)
+            d_anc = iso_dist(bx, by, anchor[0], anchor[1], aspect) if anchor is not None else None
+            if _near_edge(bx, by):
+                min_px = 8
+            elif d_anc is not None and d_anc <= 0.18:
+                min_px = max(12, total_px // 1000)
+            else:
+                min_px = max(16, total_px // 500)
+            if area >= min_px:
+                dark_candidates.append((bx, by, area))
+
+        # 3) Front tape marker detection (with keepout exclusion & continuity gating)
         marker_detected = False
         mx: float | None = None
         my: float | None = None
@@ -720,28 +1205,49 @@ class ArenaTracker:
             best_score = -1.0
             win = max(8, width // 10)
             for comp in marker_comps[:10]:
+                area = len(comp)
                 cx, cy = _centroid(comp, width, height)
                 px_x = min(width - 1, max(0, int(round(cx * width - 0.5))))
                 px_y = min(height - 1, max(0, int(round(cy * height - 0.5))))
-                if obs_detected and (px_x, px_y) in obs_pixel_mask and len(comp) < 20:
+                in_keepout = (px_x, px_y) in keepout_pixel_mask
+                if in_keepout and area < 45:
                     continue
                 nearby_dark = 0
                 for ny in range(max(0, px_y - win), min(height, px_y + win + 1)):
                     for nx in range(max(0, px_x - win), min(width, px_x + win + 1)):
                         if (nx, ny) in dark_outside_set:
                             nearby_dark += 1
+                if in_keepout and nearby_dark < 8:
+                    continue
                 edge = _near_edge(cx, cy)
                 if edge:
-                    if nearby_dark < 2 and len(comp) < 4:
+                    if nearby_dark < 2 and area < 4:
                         continue
                 else:
-                    if nearby_dark < 5 and len(comp) < 12:
+                    if nearby_dark < 5 and area < 12:
                         continue
-                score = len(comp) * (1.0 + 0.10 * min(nearby_dark, 120))
+                base_score = area * (1.0 + 0.10 * min(nearby_dark, 120))
+                if base_score < 2.0:
+                    continue
+                prox = 1.0
+                if anchor is not None:
+                    d_anc = iso_dist(cx, cy, anchor[0], anchor[1], aspect)
+                    if d_anc > 0.185:
+                        has_distinct_anchor_dark = any(
+                            iso_dist(bx, by, anchor[0], anchor[1], aspect) <= 0.14
+                            and iso_dist(bx, by, cx, cy, aspect) > 0.10
+                            for bx, by, _ in dark_candidates
+                        )
+                        if has_distinct_anchor_dark:
+                            continue
+                        if d_anc > MAX_FALLBACK_JUMP_ISO and (area < 10 or nearby_dark < 10):
+                            continue
+                    prox = 1.0 / (1.0 + (d_anc / 0.16) ** 2)
+                score = base_score * prox
                 if score > best_score:
                     best_score = score
                     best_comp = comp
-            if best_comp is not None and best_score >= 2.0:
+            if best_comp is not None:
                 marker_detected = True
                 mx, my = _centroid(best_comp, width, height)
                 marker_px = len(best_comp)
@@ -765,7 +1271,7 @@ class ArenaTracker:
                 if (nx, ny) in dark_outside_set
             ]
             local_comps = _connected_components(local_dark)
-            min_local_px = 3 if _near_edge(mx, my) else max(6, (width * height) // 1600)
+            min_local_px = 3 if _near_edge(mx, my) else max(6, total_px // 1600)
             valid_local = [c for c in local_comps if len(c) >= min_local_px]
             if valid_local:
                 dc = min(
@@ -785,19 +1291,39 @@ class ArenaTracker:
                 if iso_dist(bx, by, mx, my, aspect) >= 0.006:
                     heading_deg = round(iso_angle_deg(mx - bx, my - by, aspect), 1)
                     heading_source = "front_marker"
+            elif anchor is not None and iso_dist(mx, my, anchor[0], anchor[1], aspect) > MAX_FALLBACK_JUMP_ISO:
+                marker_detected = False
+                mx = None
+                my = None
+                marker_px = 0
             else:
                 rx, ry = mx, my
                 robot_detected = True
-        else:
-            dark_comps = _connected_components(dark_outside_list)
-            for dc in dark_comps[:5]:
-                bx, by = _centroid(dc, width, height)
-                min_px = 8 if _near_edge(bx, by) else max(16, (width * height) // 500)
-                if len(dc) >= min_px:
+
+        if not robot_detected and dark_candidates:
+            if anchor is not None:
+                near_candidates = [
+                    (iso_dist(bx, by, anchor[0], anchor[1], aspect), bx, by, area)
+                    for bx, by, area in dark_candidates
+                ]
+                near_candidates = [c for c in near_candidates if c[0] <= MAX_FALLBACK_JUMP_ISO]
+                if near_candidates:
+                    _, bx, by, area = min(
+                        near_candidates,
+                        key=lambda c: c[0] - 0.005 * min(1.0, c[3] / 120.0),
+                    )
                     rx, ry = bx, by
-                    chassis_px = len(dc)
+                    chassis_px = area
                     robot_detected = True
-                    break
+            else:
+                bx, by, area = dark_candidates[0]
+                rx, ry = bx, by
+                chassis_px = area
+                robot_detected = True
+
+        if robot_detected and rx is not None and ry is not None:
+            self._last_robot_pos = (round(rx, 4), round(ry, 4))
+            self._last_robot_ts = time.monotonic()
 
         return ArenaObservation(
             robot_detected=robot_detected,
@@ -810,11 +1336,6 @@ class ArenaTracker:
             chassis_pixels=chassis_px,
             heading_deg=heading_deg,
             heading_source=heading_source,
-            obstacle_detected=obs_detected,
-            obstacle_x=round(ox, 4) if ox is not None else None,
-            obstacle_y=round(oy, 4) if oy is not None else None,
-            obstacle_radius=round(obs_radius, 4),
-            obstacle_pixels=obs_px,
             median_luma=med_luma,
             aspect_ratio=round(aspect, 4),
             frame_age_ms=round(frame_age_ms, 1),

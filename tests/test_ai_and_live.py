@@ -172,6 +172,15 @@ def test_daemon_warm_snap_set_drive_pulse_and_skill_rpcs(
         cancel_resp = send_daemon_command({"cmd": "cancel_skill"}, socket_path=short_sock)
         assert cancel_resp["ok"] is True
         assert cancel_resp["state"] == "ARMED"
+
+        # 6) Gemini-seeded locate_robot / seed_robot RPC updates tracker & skill engine cleanly
+        seed_resp = send_daemon_command(
+            {"cmd": "seed_robot", "x": 0.42, "y": 0.71, "heading_deg": -15.0},
+            socket_path=short_sock,
+        )
+        assert seed_resp["ok"] is True
+        assert seed_resp["result"]["status"] == "reached"
+        assert seed_resp["result"]["heading_source"] == "gemini_seeded"
     finally:
         daemon.stop()
         assert fake_cam.stopped is True
@@ -217,7 +226,7 @@ def _make_fake_genai_types() -> Any:
 def test_live_tool_declarations_mode1_blocking_vs_mode2_non_blocking() -> None:
     fake_types = _make_fake_genai_types()
 
-    # Mode 1 (minimal): motion skills & task_complete are BLOCKING; stop_robot is NON_BLOCKING
+    # Mode 1 (minimal): motion skills & task_complete are BLOCKING; stop_robot & locate_robot are NON_BLOCKING
     decls_m1 = build_live_tool_declarations(fake_types, thinking_level="minimal")[0].function_declarations
     names = [d.name for d in decls_m1]
     assert names == [
@@ -226,25 +235,41 @@ def test_live_tool_declarations_mode1_blocking_vs_mode2_non_blocking() -> None:
         "turn_to_heading",
         "turn_by",
         "move_relative",
+        "locate_robot",
         "stop_robot",
         "task_complete",
     ]
     by_name_m1 = {d.name: d.behavior for d in decls_m1}
     assert by_name_m1["drive_to"] == "BLOCKING"
     assert by_name_m1["follow_waypoints"] == "BLOCKING"
+    assert by_name_m1["locate_robot"] == "NON_BLOCKING"
     assert by_name_m1["stop_robot"] == "NON_BLOCKING"
 
     # Mode 2 (default medium / low): ALL tools MUST be NON_BLOCKING
     decls_m2 = build_live_tool_declarations(fake_types)[0].function_declarations
     assert all(d.behavior == "NON_BLOCKING" for d in decls_m2)
 
-    # CLI default thinking level is medium and prompt explicitly instructs backtracking on lost visuals
-    parsed = build_parser().parse_args(["live-drive", "--goal", "Circle obstacle"])
+    # Pure-Gemini teaching mode exposes ONLY open-loop primitives
+    decls_pure = build_live_tool_declarations(fake_types, pure_gemini=True)[0].function_declarations
+    assert [d.name for d in decls_pure] == ["turn_by", "move_relative", "stop_robot", "task_complete"]
+
+    # CLI flags & prompt checks
+    parsed = build_parser().parse_args(
+        ["live-drive", "--goal", "Circle obstacle", "--hud-server", "--hud-port", "8085", "--audio-out", "--pure-gemini"]
+    )
     assert parsed.thinking == "medium"
+    assert parsed.hud_server is True
+    assert parsed.hud_port == 8085
+    assert parsed.audio_out is True
+    assert parsed.pure_gemini is True
     prompt = build_live_system_instruction("Circle obstacle")
     assert "backtrack" in prompt.lower()
+    assert "locate_robot" in prompt
     assert "BOT:LOST" in prompt
     assert "move_relative" in prompt
+    pure_prompt = build_live_system_instruction("Circle obstacle", pure_gemini=True)
+    assert "PURE-GEMINI" in pure_prompt
+    assert "backtrack" in pure_prompt.lower()
 
 
 def test_live_driver_protocol_phase_locked_handoff_cancellation_and_operator_redirect(
@@ -576,6 +601,9 @@ def test_live_driver_mode2_low_thinking_omits_scheduling_and_anti_thrash_guard(
         config=cfg,
         calibrate=False,
         enable_hud=False,
+        hud_server=True,
+        hud_port=0,
+        audio_out=False,
         client_factory=lambda _k: _FakeClient(),
         frame_provider=lambda: b"\xff\xd8LIVE\xff\xd9",
         command_sender=_fake_send,

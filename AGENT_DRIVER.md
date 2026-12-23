@@ -65,15 +65,18 @@ pc-radio skill waypoints --points "0.75,0.65;0.75,0.28;0.30,0.28;0.30,0.65" --ke
 
 ## 3. Gemini Live 1 Pilot (`pc-radio live-drive`)
 
-Streams the `640×480` Visual Grounding HUD at `1.0 FPS` to **`gemini-live-1`** (`v1beta`, default `--thinking medium` with background reasoning, `NON_BLOCKING` skills, anti-thrash guard, and `proactive_video=False`):
+Streams the `640×480` Visual Grounding HUD at `1.0 FPS` to **`gemini-live-1`** (`v1beta`, default `--thinking medium` with background reasoning, `NON_BLOCKING` skills, anti-hijack keepout masking, Gemini-seeded `locate_robot`, and `proactive_video=False`):
 ```bash
 source ~/pc-radio/.venv/bin/activate
 pc-radio live-drive \
-  --goal "Drive the black robot (yellow tape marks its FRONT) in a smooth 360-degree circle around the blue hexapod without colliding or leaving the frame."
+  --hud-server \
+  --goal "Drive the black robot in a smooth 360-degree circle around the blue hexapod without colliding or leaving the frame."
 ```
-* If the robot leaves camera view (`target_lost` / `BOT:LOST`), the system prompt and skill result automatically instruct Gemini to backtrack its recent steps via `move_relative` until the robot returns to the HUD.
-* Type live operator redirects + `Enter` anytime in SSH (e.g., `tighter circle`, `reverse direction`, `park at top-left`, or `stop`)—`live-drive` preempts the active skill cleanly and hands Gemini a fresh settled HUD frame.
-* Pass `--thinking minimal` for lowest-latency Mode 1 (`BLOCKING` skills), or `--marker-color none` for markerless driving.
+* **Optional Bird's-Eye Warp for Angled Cameras:** Run `pc-radio calibrate-warp` (inspect `/tmp/warp_grid.jpg`), then `pc-radio calibrate-warp --corners "TL;TR;BR;BL"` to flatten an angled tripod camera into a 1:1 top-down map.
+* **Live Audience Web Dashboard (`--hud-server`, port `8080`):** Watch the `640×480` HUD, Gemini transcripts, and active skills in any LAN browser (`http://<pi-host>:8080`) and send live operator redirects or E-STOP directly from the page.
+* **Live Gemini Voice (`--audio-out`):** Plays Gemini's 24 kHz voice commentary out the Pi speaker (`aplay`/`paplay`/`play`) with instant barge-in flush.
+* **Zero-Tape / Pure-Gemini Modes:** Pass `--marker-color none` for zero-tape Gemini-seeded + motion-delta tracking, or `--pure-gemini` to compare pure open-loop VLM control (`turn_by` + `move_relative` only) against closed-loop skills.
+* If the robot leaves camera view (`target_lost` / `BOT:LOST`), the prompt and skill result instruct Gemini to backtrack via `move_relative` until back on the HUD.
 
 ---
 

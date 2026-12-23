@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+import math
 from typing import Literal
 
 ChannelMode = Literal["bipolar", "unipolar"]
@@ -139,6 +140,8 @@ class CameraConfig:
     gain: int = 20
     backlight_compensation: int = 1
     power_line_frequency: int = 2  # 2 = 60 Hz (US), 1 = 50 Hz, 0 = disabled
+    floor_corners: tuple[tuple[float, float], ...] | None = None
+    warp_file: str = ""
 
     def validate(self) -> None:
         if self.width <= 0 or self.height <= 0:
@@ -151,6 +154,43 @@ class CameraConfig:
             raise ValueError(f"stream_fps must be 1..30, got {self.stream_fps}")
         if self.skip_frames < 0:
             raise ValueError("skip_frames must be >= 0")
+        if self.floor_corners is not None:
+            if len(self.floor_corners) != 4:
+                raise ValueError(
+                    f"floor_corners must contain exactly 4 (x, y) pairs, got {len(self.floor_corners)}"
+                )
+            pts: list[tuple[float, float]] = []
+            for idx, pt in enumerate(self.floor_corners):
+                if len(pt) != 2:
+                    raise ValueError(f"floor_corners[{idx}] must be a 2-element (x, y) pair")
+                x, y = float(pt[0]), float(pt[1])
+                if not (
+                    math.isfinite(x)
+                    and math.isfinite(y)
+                    and 0.0 <= x <= 1.0
+                    and 0.0 <= y <= 1.0
+                ):
+                    raise ValueError(
+                        f"floor_corners[{idx}]=({x}, {y}) must be finite and in [0.0, 1.0]"
+                    )
+                pts.append((x, y))
+            signed_area = 0.5 * sum(
+                pts[i][0] * pts[(i + 1) % 4][1] - pts[(i + 1) % 4][0] * pts[i][1]
+                for i in range(4)
+            )
+            if signed_area <= 1e-6:
+                raise ValueError(
+                    "floor_corners must be 4 non-collinear corners in TL, TR, BR, BL order "
+                    "with positive polygon area"
+                )
+            for i in range(4):
+                p0, p1, p2 = pts[i], pts[(i + 1) % 4], pts[(i + 2) % 4]
+                cross = (p1[0] - p0[0]) * (p2[1] - p1[1]) - (p1[1] - p0[1]) * (p2[0] - p1[0])
+                if cross <= 1e-8:
+                    raise ValueError(
+                        "floor_corners must be strictly convex and non-collinear in "
+                        "TL, TR, BR, BL order"
+                    )
 
 
 @dataclass(frozen=True)
