@@ -34,6 +34,8 @@ class RadioTxLoop:
         self._last_error: BaseException | None = None
         self._running = False
         self._atexit_registered = False
+        self._frames_sent = 0
+        self._max_jitter_ms = 0.0
 
     @property
     def is_running(self) -> bool:
@@ -47,16 +49,26 @@ class RadioTxLoop:
     def last_error(self) -> BaseException | None:
         return self._last_error
 
+    def tx_stats(self) -> dict[str, float | int]:
+        return {
+            "frames_sent": self._frames_sent,
+            "tx_max_jitter_ms": round(self._max_jitter_ms, 2),
+            "dma_underruns": self._backend.dma_underruns,
+        }
+
     def start(self, install_signal_handlers: bool = False) -> None:
         if self._running:
             return
         self._stop_event.clear()
         self._last_error = None
         self._backend.open()
-        # Flush an initial safe disarmed frame immediately upon open
-        safe_frame = self._safety.step()
-        self._backend.send_frame(safe_frame)
-        self._last_frame = safe_frame
+        # Flush an initial safe disarmed burst immediately upon open
+        burst_n = max(1, self._backend.burst_size)
+        init_frames = [self._safety.step() for _ in range(burst_n)]
+        self._backend.send_burst(init_frames)
+        self._last_frame = init_frames[-1]
+        self._frames_sent = len(init_frames)
+        self._max_jitter_ms = 0.0
 
         self._running = True
         self._thread = threading.Thread(
@@ -106,15 +118,33 @@ class RadioTxLoop:
                 pass
 
     def _run(self) -> None:
+        # Hardware DMA backends (burst_size >= 2) gate timing via ready_for_burst(); poll at 10 ms
+        # so the queued slot is topped up promptly. Software/mock backends (burst_size == 1) pace at 50 Hz.
+        poll_period_s = min(self._period_s, 0.010) if self._backend.burst_size >= 2 else self._period_s
         next_tick = time.perf_counter()
+        last_send_s = next_tick
+        expected_burst_s = max(1, self._backend.burst_size) * (
+            self._safety.config.ppm.frame_length_us / 1_000_000.0
+        )
+
         while not self._stop_event.is_set():
-            next_tick += self._period_s
+            next_tick += poll_period_s
             try:
-                frame = self._safety.step()
-                self._backend.send_frame(frame)
-                self._last_frame = frame
-                if self._on_frame is not None:
-                    self._on_frame(frame)
+                if self._backend.ready_for_burst():
+                    now_perf = time.perf_counter()
+                    gap_ms = max(0.0, (now_perf - last_send_s - expected_burst_s) * 1000.0)
+                    if self._frames_sent > self._backend.burst_size and gap_ms > self._max_jitter_ms:
+                        self._max_jitter_ms = gap_ms
+                    last_send_s = now_perf
+
+                    burst_n = max(1, self._backend.burst_size)
+                    burst = [self._safety.step() for _ in range(burst_n)]
+                    self._backend.send_burst(burst)
+                    self._last_frame = burst[-1]
+                    self._frames_sent += len(burst)
+                    if self._on_frame is not None:
+                        for frame in burst:
+                            self._on_frame(frame)
             except BaseException as exc:
                 self._last_error = exc
                 self._safety.estop()
@@ -128,5 +158,5 @@ class RadioTxLoop:
                 time.sleep(0.0002)
             # Avoid spiral of catch-up ticks if paused by OS
             now = time.perf_counter()
-            if now - next_tick > self._period_s * 2:
+            if now - next_tick > poll_period_s * 2:
                 next_tick = now

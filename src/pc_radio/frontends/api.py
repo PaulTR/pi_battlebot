@@ -77,6 +77,21 @@ class CombatRobotController:
     def last_frame(self) -> ChannelFrame | None:
         return self._loop.last_frame
 
+    @property
+    def pulse_active(self) -> bool:
+        return self._safety.pulse_active
+
+    def tx_stats(self) -> dict[str, float | int]:
+        return self._loop.tx_stats()
+
+    def start_pulse(self, throttle: float, steering: float, n_frames: int) -> None:
+        """Start an exact frame-counted drive pulse (each frame = 20 ms at 50 Hz)."""
+        self._safety.start_pulse(throttle=throttle, steering=steering, n_frames=n_frames)
+
+    def cancel_pulse(self) -> None:
+        """Abort any active frame-counted pulse immediately and snap drive to neutral."""
+        self._safety.cancel_pulse()
+
     def start(self) -> None:
         self._loop.start(install_signal_handlers=self._install_signal_handlers)
 

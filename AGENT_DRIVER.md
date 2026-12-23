@@ -1,20 +1,26 @@
-# AI Battlebot Driver Guide (`agy`, Fast Gemini API & Gemini Live 1)
+# AI Battlebot Driver Guide (Local Closed-Loop Skills, Gemini Live 1 & `agy`)
 
-`pc-radio` supports **three AI driving modes**, all sharing the same rock-solid safety daemon (`pc-radio daemon`), warm ~50 ms USB camera stream, hard weapon lock (`CH3 = 1000 µs` OFF), and physical FS-i6 **`SwD` UP** instant override.
+`pc-radio` runs a 3-layer hierarchical architecture on the Raspberry Pi 3B:
+
+1. **Exact 20 ms Frame-Counted PPM (`pigpio_ppm.py`):** 2-frame DMA bursts (`~40–80 ms` crash cutoff) packing individually stepped frames so turn pulses have exact 20 ms resolution with zero ±40 ms jitter.
+2. **Local Closed-Loop Motion Skills & Low-Latency V4L2 Vision (`camera.py`, `vision_guard.py`, `motion_skills.py`):** OpenCV V4L2 capture (`CAP_PROP_BUFFERSIZE=1`), `<5 ms` isotropic 4:3 NumPy/OpenCV tracking, visual MAD settle gating (`~120–180 ms`), and 6 general-purpose closed-loop motion skills inside `pc-radio daemon`.
+3. **Visual Pilot (`live-drive` on `gemini-live-1` or `agy` CLI):** Plans spatial goals directly from a `640×480` Visual Grounding HUD (`0.0–1.0` grid, `[0.12..0.88]` safe box, heading arrow, active waypoints, keepouts) instead of outputting raw motor PWM.
 
 ---
 
 ## 0. One-Time Setup on the Pi 3B
 
-Install `ffmpeg` (for the persistent warm ~50 ms camera stream) and the `google-genai` SDK:
+Install prebuilt ARM64 OpenCV + NumPy via **`apt`** (never `pip` on a Pi 3B!) and `google-genai`:
 ```bash
 cd ~/pc-radio && git pull
-sudo apt-get install -y ffmpeg v4l-utils
+sudo apt-get update
+sudo apt-get install -y python3-opencv python3-numpy ffmpeg v4l-utils fswebcam
 source .venv/bin/activate
 pip install -e ".[pi,ai]"
 ```
+*(Ensure `.venv` uses `--system-site-packages`—running `./scripts/setup_pi.sh` handles this automatically.)*
 
-For **Mode B (`ai-drive`)** and **Mode C (`live-drive`)**, store your Gemini API key in a **local gitignored `.env` file** on the Pi (never commit `.env`!):
+Store your Gemini API key in a **local gitignored `.env` file** on the Pi (never commit `.env`!):
 ```bash
 cat <<'EOF' > ~/pc-radio/.env
 GEMINI_API_KEY=YOUR_API_KEY_HERE
@@ -26,78 +32,65 @@ chmod 600 ~/pc-radio/.env
 
 ## 1. Start the Safety Daemon (Terminal 1 — Always Required)
 
-Keep **`SwD` UP** on your FS-i6 while powering on the robot, start the daemon (opens both the 50 Hz PPM link AND the persistent warm `320x240` camera stream!), then flip **`SwD` DOWN** when ready:
-
+Keep **`SwD` UP** on your FS-i6 while powering on the robot, start the daemon, then flip **`SwD` DOWN** when ready:
 ```bash
 source ~/pc-radio/.venv/bin/activate
 pc-radio daemon --arm-drive --max-move-s 1.5
 ```
-* Confirm output prints **`Camera: WARM (320x240@15fps)`** — snaps now take **~50 ms** (~20 KB JPEG) instead of 2,000 ms (342 KB)!
-* **Weapon safety:** CH3 is **hard-locked OFF (`1000 µs`)** unless you explicitly pass `--allow-weapon`.
+* Confirm `Camera: WARM [opencv: ...]` and `Throttled: 0x0`.
+* **Weapon safety:** CH3 stays **hard-locked OFF (`1000 µs`)** unless you explicitly pass `--allow-weapon`.
 * **Instant override:** Flip **`SwD` UP** on your FS-i6 (or press **`Ctrl-C`**) at any moment.
 
 ---
 
-## 2. Verify Yellow-Tape Tracker & Closed-Loop Guardrail (1-Second Check)
+## 2. Staged Bench-to-Floor Checks (Terminal 2)
 
-Before driving, verify that the local visual tracker locks onto your robot's **yellow front tape**, heading angle, and the blue obstacle (or run `pc-radio calibrate` standalone to inspect measured turn/drive speeds):
 ```bash
 source ~/pc-radio/.venv/bin/activate
-pc-radio track-check
+
+# Stage 1 (Robot OFF): verify FPS >= 20, tracker < 10 ms, 0 DMA underruns, and inspect HUD
+pc-radio camera-bench --seconds 5
+pc-radio track-check          # writes 640x480 HUD preview to /tmp/battlebot_hud.jpg
+
+# Stage 2 (Robot ON, SwD DOWN): 4-pulse CW/CCW + out/back floor calibration
 pc-radio calibrate
+
+# Stage 3-4 (No VLM): verify single skills & multi-waypoint navigation directly
+pc-radio skill turn-to --deg 0
+pc-radio skill drive-to --x 0.72 --y 0.65
+pc-radio skill waypoints --points "0.75,0.65;0.75,0.28;0.30,0.28;0.30,0.65" --keepout 0.55,0.45,0.14
 ```
-Both `ai-drive` and `live-drive` automatically run this **3-pulse startup self-calibration** (`--no-calibrate` to skip) and closed-loop guardrail (`--marker-color yellow`), providing:
-* **Live floor/battery calibration:** Measures real CW/CCW turn rates (deg/s), straight speed (frame-widths/s), and straight-line drift in ~3 seconds, feeds exact 45°/90°/step durations to Gemini, and auto-tunes guardrail caps & `steering_trim`.
-* **Firm carpet torque + short-pulse caps** (`--max-throttle 0.85`, `--max-steering 0.90`, `--max-hold-s 0.28`, spot-turn cap `0.18 s`) so turns always break carpet stiction without whipping off-camera.
-* **Real-time error detection & self-correction:** `OVERSHOT_TURN` / `OVERSHOT_DISTANCE` (auto-shortens pulse duration without starving torque), `VEER_DRIFT` (learns bounded auto steering trim), `WRONG_TURN_DIRECTION`, `STALLED`, `EDGE_GUARD` (auto-reverses/turns back to center with firm torque near camera edges), `OBSTACLE_GUARD`, **`OFF_FRAME_BACKTRACK`** (automatically backtracks up to 3 attempts if the robot rolls out of view before giving up), and `TARGET_LOST` (safe stop if still missing).
 
 ---
 
-## 3. Mode B (Most Controlled Closed-Loop!): `pc-radio ai-drive`
+## 3. Gemini Live 1 Pilot (`pc-radio live-drive`)
 
-Runs crisp stop-and-verify steps via **`gemini-helium`** (`thinking_level="minimal"`) with live ground-truth `(x, y, heading)` telemetry and error alerts injected into every prompt:
-
+Streams the `640×480` Visual Grounding HUD at `1.0 FPS` to **`gemini-live-1`** (`v1beta`, Mode 1 `--thinking minimal` + `BLOCKING` skills + `NON_BLOCKING` `stop_robot`, `proactive_video=False`):
 ```bash
 source ~/pc-radio/.venv/bin/activate
-pc-radio ai-drive \
-  --model gemini-helium \
-  --thinking minimal \
-  --goal "Drive the black robot (bright yellow tape marks its FRONT) in a smooth 360-degree circle around the blue hexapod without hitting it or leaving the camera frame."
+pc-radio live-drive \
+  --goal "Drive the black robot (yellow tape marks its FRONT) in a smooth 360-degree circle around the blue hexapod without colliding or leaving the frame."
 ```
-*(Pass `--continuous` for bounded pipelined motion, or tune `--max-steering 0.45 --max-hold-s 0.40` if it still turns too aggressively.)*
+* Type live operator redirects + `Enter` anytime in SSH (e.g., `tighter circle`, `reverse direction`, `park at top-left`, or `stop`)—`live-drive` preempts the active skill cleanly and hands Gemini a fresh settled HUD frame.
+* Pass `--thinking low` for opt-in Mode 2 background reasoning (`NON_BLOCKING` tools with anti-thrash guard), or `--marker-color none` for markerless driving.
 
 ---
 
-## 4. Mode C (Real-Time Streaming): Gemini Live 1 (`pc-radio live-drive`)
+## 4. Interactive `agy` CLI Tool Reference
 
-Streams continuous live video (`1.5 fps`) over a persistent WebSocket to **`gemini-live-1`** (`v1beta`, `thinking_level="minimal"`) with `NON_BLOCKING` `set_drive` tool calls—guarded in real time by the frame-edge/obstacle/error-correction controller:
+When driving from `agy` (`cd ~/pc-radio && source .venv/bin/activate && agy`), prefer the local closed-loop skills and the `640×480` HUD preview over raw PWM guesses:
 
-```bash
-source ~/pc-radio/.venv/bin/activate
-pc-radio live-drive --goal "Drive the black robot (bright yellow tape marks its FRONT) in a smooth continuous 360-degree circle around the blue hexapod without colliding or leaving the frame."
-```
-*(Type live nudges like `tighter circle`, `reverse`, or `stop` + Enter in SSH while it drives.)*
-
----
-
-## 4. Mode A (Upgraded `agy` CLI): Curved Arcs + Chained Sequences + Warm Snaps
-
-If driving via `agy` in Terminal 2 (`cd ~/pc-radio && source .venv/bin/activate && agy`), your warm daemon camera cuts every snapshot from 2.0 s to ~50 ms and shrinks uploads 15×, and `agy` can now execute **smooth curved arcs** and **multi-segment sequences**:
-
-### Agent Tool Reference (Read by `agy`)
 ```bash
 pc-radio status
-pc-radio snap /tmp/battlebot_view.jpg
-pc-radio move --throttle 0.85 --steering 0.45 --seconds 0.70 --snap /tmp/battlebot_view.jpg
-pc-radio sequence --moves '[{"throttle":0.85,"steering":0.5,"seconds":0.6},{"throttle":0.85,"steering":0.3,"seconds":0.5}]' --snap /tmp/battlebot_view.jpg
+pc-radio track-check                                    # prints JSON pose + writes /tmp/battlebot_hud.jpg
+pc-radio calibrate                                      # 4-pulse carpet calibration
+pc-radio skill turn-to --deg 90
+pc-radio skill turn-by --deg -45
+pc-radio skill drive-to --x 0.72 --y 0.30 --keepout 0.55,0.45,0.14
+pc-radio skill waypoints --points "0.75,0.65;0.75,0.28;0.30,0.28;0.30,0.65" --keepout 0.55,0.45,0.14
+pc-radio skill move-rel --distance -0.15
+pc-radio skill cancel
 pc-radio stop
 ```
-
-### Visual Driving Rules for `agy`
-1. **Verified Top-Down Kinematics (Camera is NOT Mirrored):**
-   * `--steering` **`+`** (`+0.1` to `+1.0`) spins **CLOCKWISE (CW)** viewed from above (right turn from the robot's front wedge).
-   * `--steering` **`-`** (`-0.1` to `-1.0`) spins **COUNTER-CLOCKWISE (CCW)** viewed from above (left turn from the robot's front wedge).
-   * Always locate the robot's **front** (sloped wedge / colored front tape marker, or first forward displacement) before picking CW (`+`) vs. CCW (`-`)—never confuse steering sign with screen-left/screen-right!
-   * **Measured turn rate:** `--throttle 0.0 --steering 0.85 --seconds 0.35` spins **~180°** (~500°/s). Use **gentle steering** (`±0.20` to `±0.45`) with `--throttle 0.70–0.90` for smooth curved arcs, and short `0.12–0.20 s` pulses for small spot-turns so you don't overshoot.
-2. **Prefer Smooth Curved Arcs Over Micro-Taps:** Combine `--throttle` (0.7–0.9) and gentle `--steering` (±0.20 to ±0.45) for `0.40`–`0.80 s` arcs—or chain 2–3 segments with `pc-radio sequence`—so the robot glides smoothly instead of stuttering.
-3. **Always Inspect After Each Action:** Read `/tmp/battlebot_view.jpg` after every `move --snap` / `sequence --snap`, stay clear of walls/obstacles/frame edges, never touch the weapon, and finish with `pc-radio stop`.
+* **HUD coordinate conventions:** `x ∈ [0..1]` left→right, `y ∈ [0..1]` top→bottom, safe box `[0.12..0.88]`. Heading: `0°=right`, `+90°=down`, `-90°=up`, `±180°=left`; `+` = CW, `-` = CCW.
+* Always inspect `/tmp/battlebot_hud.jpg` after each skill when verifying progress, never touch the weapon, and end with `pc-radio stop`.

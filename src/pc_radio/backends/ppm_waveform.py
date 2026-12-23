@@ -68,3 +68,16 @@ def build_ppm_frame_segments(
         )
     segments.append(PulseSegment(high=idle_level, duration_us=sync_us))
     return segments
+
+
+def build_ppm_burst_segments(
+    frames_channels_us: list[tuple[int, ...] | list[int]] | tuple[tuple[int, ...], ...],
+    ppm: PPMConfig,
+) -> list[PulseSegment]:
+    """Concatenate exact CPPM segments for an ordered burst of individually stepped frames."""
+    if not frames_channels_us:
+        raise ValueError("frames_channels_us must contain at least one frame")
+    segments: list[PulseSegment] = []
+    for channels_us in frames_channels_us:
+        segments.extend(build_ppm_frame_segments(channels_us, ppm))
+    return segments

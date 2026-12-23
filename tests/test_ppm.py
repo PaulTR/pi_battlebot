@@ -7,7 +7,9 @@ from dataclasses import dataclass
 import pytest
 
 from pc_radio.backends.pigpio_ppm import PigpioPPMBackend
-from pc_radio.backends.ppm_waveform import build_ppm_frame_segments
+from pc_radio.backends.ppm_waveform import build_ppm_burst_segments, build_ppm_frame_segments
+from pc_radio.core.config import default_malenki_hv_config
+from pc_radio.core.safety import SafetyController
 from pc_radio.core.types import ChannelFrame, PPMConfig, SafetyState
 
 
@@ -174,3 +176,46 @@ def test_pigpio_backend_single_queued_finite_burst_and_safe_recycling() -> None:
     backend.close()
     assert pi.stopped is True
     assert pi.writes[-1] == (18, 1)
+
+
+def test_ppm_burst_packs_distinct_frames_for_exact_20ms_pulse_resolution() -> None:
+    """An odd 3-frame pulse with burst_frames=2 packs [active, active] then [active, neutral] -> 0 jitter."""
+    cfg = default_malenki_hv_config()
+    safety = SafetyController(cfg)
+    safety.enable_drive_deadman(False)
+    safety.arm_drive()
+    safety.start_pulse(throttle=0.0, steering=0.85, n_frames=3)
+
+    t = 10.0
+    burst1 = [safety.step(t + i * 0.02) for i in range(2)]
+    burst2 = [safety.step(t + (i + 2) * 0.02) for i in range(2)]
+
+    # Frames 1, 2, 3 active (CH1 != 1500), Frame 4 snaps immediately to neutral (1500)!
+    assert burst1[0].channels_us[0] > 1800
+    assert burst1[1].channels_us[0] > 1800
+    assert burst2[0].channels_us[0] > 1800
+    assert burst2[1].channels_us[0] == 1500
+    assert safety.pulse_active is False
+
+    # Verify packed 2-frame DMA waveform encodes BOTH distinct frames cleanly (40,000 us total)
+    segs = build_ppm_burst_segments([f.channels_us for f in burst2], cfg.ppm)
+    assert len(segs) == 28  # 14 segments per 6-ch frame * 2 frames
+    assert sum(s.duration_us for s in segs) == 2 * cfg.ppm.frame_length_us
+
+    fake_mod = _FakePigpioModule()
+    backend = PigpioPPMBackend(cfg.ppm, pigpio_module=fake_mod)
+    backend.open()
+    pi = fake_mod.pi_instance
+    pi.active_wid = _FakePigpioModule.NO_TX_WAVE
+
+    assert backend.ready_for_burst() is True
+    backend.send_burst(burst1)
+    assert backend.ready_for_burst() is True  # 1 playing, 0 queued
+    pi.active_wid = 0
+    backend.send_burst(burst2)
+    pi.active_wid = 0  # simulate wave 0 still playing while wave 1 is queued via ONE_SHOT_SYNC
+    assert backend.ready_for_burst() is False  # 1 playing + 1 queued -> loop waits cleanly (no dropped frames!)
+    pi.active_wid = 1
+    assert backend.ready_for_burst() is True  # wave 0 finished -> slot free
+    assert backend.dma_underruns == 0
+    backend.close()

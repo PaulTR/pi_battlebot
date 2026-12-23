@@ -187,86 +187,86 @@ You can tune pulse durations, endpoints, direction inversion, and slew rates in 
 
 ---
 
-## 7. Autonomous AI Driving (USB Camera + Gemini)
+## 7. Autonomous AI Driving (USB Camera + Local Skills + Gemini Live 1)
 
-`pc-radio` includes a warm camera stream (`~50 ms` per `320×240` JPEG via `ffmpeg`) and a local safety daemon (`pc-radio daemon`) that supports **three AI driving modes**. For AI + webcam workloads, use a **Raspberry Pi 3B (or 4)** running **64-bit Raspberry Pi OS Lite** with a solid **5.1 V / 2.5 A–3.5 A** power supply (to avoid USB-camera brownouts).
+`pc-radio` uses a **3-layer hierarchical control stack** designed for reliable real-time autonomy on a **Raspberry Pi 3B (or 4)** running **64-bit Raspberry Pi OS Lite** with a solid **5.1 V / 2.5 A–3.5 A** power supply:
 
-### Comparing the 3 AI Driving Modes
+1. **Layer 1 — Exact 20 ms Frame-Counted PPM (`pigpio_ppm.py`):** Keeps `burst_frames = 2` (80 ms crash-safe DMA cutoff) while packing two individually stepped frames (`[frame_0, frame_1]`) per wave for exact 20 ms pulse resolution with zero ±40 ms quantization jitter.
+2. **Layer 2 — Local Closed-Loop Motion Skills & Fast V4L2 Vision (`camera.py`, `vision_guard.py`, `motion_skills.py`):**
+   - OpenCV V4L2 capture (`CAP_PROP_BUFFERSIZE = 1` + background `grab()` drain thread) with mean-normalized luma MAD visual settle gating (`~120–180 ms` provably stationary frames).
+   - Vectorized NumPy/OpenCV `ArenaTracker` (`<5 ms` on Pi 3B) with isotropic 4:3 geometry, HSV marker tracking (single yellow front tape default or `--marker-color none` fallback), full-border scanning, and `CarpetKinematics`.
+   - 6 task-agnostic local closed-loop skills hosted inside `pc-radio daemon`: `drive_to`, `follow_waypoints` (≤4 points, ≤8 s cap), `turn_to_heading`, `turn_by`, `move_relative`, and `stop_robot`.
+3. **Layer 3 — Gemini Live 1 Visual Pilot (`live-drive`) or `agy` CLI:**
+   - Client renders a **`640×480` Visual Grounding HUD** (`0.0–1.0` coordinate grid, `[0.12..0.88]` safe box, robot ring + heading arrow, active waypoints, keepout circles) at `1.0 FPS` so Gemini plans high-level spatial skills instead of guessing raw motor PWM.
 
-| Mode | Command | How It Works | Best For |
-| :--- | :--- | :--- | :--- |
-| **Tier 1 (`agy` CLI)** | `agy` + `pc-radio move`/`sequence` | Agent runs CLI commands turn-by-turn and inspects `/tmp/battlebot_view.jpg` | Interactive experimentation & multi-step reasoning (`~3–8 s/step`) |
-| **Tier 2 (`ai-drive`)** | `pc-radio ai-drive` | Direct stateless Python loop using the **Gemini Interactions API** (`gemini-helium`, `thinking_level="minimal"`) with strict JSON output (`throttle`, `steering`, `duration_s`) and pipelined continuous driving | **Most predictable & debuggable fast driving** (`~0.6–1.2 s/step`, no conversation drift, easy `--step-mode`) |
-| **Tier 3 (`live-drive`)** | `pc-radio live-drive` | Persistent WebSocket to **Gemini Live 1** (`gemini-live-1`, `v1beta`) streaming continuous `1.5 fps` video with `NON_BLOCKING` `set_drive` tool calls | **Smoothest real-time continuous motion & live mid-run steering** (sees motion continuously across frames; type nudges like `tighter` or `stop` in SSH while it drives) |
+### A. One-Time Setup on the Pi (OpenCV/NumPy via `apt` + Gemini SDK + API Key)
 
-### A. One-Time Setup on the Pi (Camera + Gemini SDK + API Key)
-
-1. Install system video tools and the `google-genai` SDK:
+1. Install prebuilt ARM64 OpenCV/NumPy (`apt`, never `pip` on Pi 3B!) and the `google-genai` SDK:
    ```bash
    cd ~/pc-radio && git pull
-   sudo apt-get install -y ffmpeg v4l-utils fswebcam
+   sudo apt-get update
+   sudo apt-get install -y python3-opencv python3-numpy ffmpeg v4l-utils fswebcam
    source .venv/bin/activate
    pip install -e ".[pi,ai]"
    ```
+   *(If your `.venv` was created without `--system-site-packages`, re-run `./scripts/setup_pi.sh` so `.venv` sees `python3-opencv` and `python3-numpy`.)*
 2. Save your Gemini API key in a **local gitignored `.env` file** on the Pi *(never commit `.env`!)*:
    ```bash
    echo 'GEMINI_API_KEY=your_api_key_here' > ~/pc-radio/.env
    chmod 600 ~/pc-radio/.env
    ```
-3. *(Optional)* Verify camera framing & exposure (`brightness = 80`, `gain = 20`, `YUYV` are pre-configured in [configs/combat_bot.toml](configs/combat_bot.toml)):
-   ```bash
-   pc-radio snap /tmp/battlebot_view.jpg
-   # On your Mac:
-   scp <user>@battlebot.lan:/tmp/battlebot_view.jpg /tmp/battlebot_view.jpg && open /tmp/battlebot_view.jpg
-   ```
 
-### B. Start the Safety Daemon (Terminal 1 — Always Required for AI Modes)
+### B. Start the Safety Daemon (Terminal 1 — Always Required for Skills & Live AI)
 
-Keep **`SwD` UP** on your FS-i6 while powering on the robot, start the daemon, then flip **`SwD` DOWN** when ready for AI control:
+Keep **`SwD` UP** on your FS-i6 while powering on the robot, start the daemon, then flip **`SwD` DOWN** when ready:
 ```bash
 source ~/pc-radio/.venv/bin/activate
 pc-radio daemon --arm-drive --max-move-s 1.5
 ```
-* Confirm it prints **`Camera: WARM (320x240@15fps)`**.
+* Confirm it prints **`Camera: WARM [opencv: 640x480 MJPG@30fps]`** (or YUYV fallback) and **`Throttled: 0x0`**.
 * **Weapon safety:** CH3 weapon stays **hard-locked OFF (`1000 µs`)** unless you explicitly pass `--allow-weapon`.
 * **Instant override:** Flip **`SwD` UP** on your FS-i6 (or press **`Ctrl-C`** in Terminal 1) at any moment.
 
-### C. Verify Camera Tracking & Launch an AI Pilot (Terminal 2)
+### C. Staged Bench-to-Floor Verification (Terminal 2)
 
-Activate `.venv` in a second SSH terminal (`source ~/pc-radio/.venv/bin/activate`).
+Activate `.venv` in Terminal 2 (`source ~/pc-radio/.venv/bin/activate`) and verify lower layers before launching Gemini Live:
 
-*(Recommended)* Place a strip of **bright yellow tape** across the robot's front wedge and run a 1-second check to confirm the local error-correction tracker locks onto your robot's position, heading, and the blue obstacle (and optionally test the 3-pulse floor/battery calibration standalone):
-```bash
-pc-radio track-check
-pc-radio calibrate   # optional standalone 3-pulse CW/CCW/straight speed check
-```
+1. **Camera, Tracker & HUD Check (Robot OFF):**
+   ```bash
+   pc-radio camera-bench --seconds 5
+   pc-radio track-check          # saves 640x480 HUD preview to /tmp/battlebot_hud.jpg
+   # Inspect HUD from your Mac:
+   # scp <user>@battlebot.lan:/tmp/battlebot_hud.jpg /tmp/ && open /tmp/battlebot_hud.jpg
+   ```
+   Check for `measured_fps >= 20`, `tracker_p95_ms < 10`, `dma_underruns == 0`, and `throttled == "0x0"`.
+2. **4-Pulse Floor Calibration (Robot ON, `SwD` DOWN):**
+   ```bash
+   pc-radio calibrate
+   ```
+   Measures live CW/CCW turn rates and straight speed + returns to start using exact 20 ms pulses and visual settle gating.
+3. **Standalone Local Motion Skills (No VLM):**
+   ```bash
+   pc-radio skill turn-to --deg 0
+   pc-radio skill drive-to --x 0.72 --y 0.65
+   pc-radio skill waypoints --points "0.75,0.65;0.75,0.28;0.30,0.28;0.30,0.65" --keepout 0.55,0.45,0.14
+   # Markerless open-loop test (no yellow tape required):
+   pc-radio skill --marker-color none turn-by --deg 90
+   pc-radio skill --marker-color none move-rel --distance -0.15
+   ```
 
-Both `ai-drive` and `live-drive` automatically run a **3-pulse startup self-calibration** (skip with `--no-calibrate`) plus the **closed-loop visual guardrail** (`--marker-color yellow`, disable with `--no-guard`) that:
-* Measures real **CW deg/s**, **CCW deg/s**, **straight travel speed**, and **straight-line pull** on your current carpet & battery, injects the measured durations directly into Gemini, and auto-tunes `max_turn_s`, `max_hold_s`, and `steering_trim`.
-* Clamps single-move duration (`0.28 s` forward / `0.18 s` spot-turn before auto-tuning) while keeping **firm carpet breakaway torque** (`0.85` throttle / `0.90` steering) so turns never stall on carpet and never whip off-camera.
-* Detects **overspun turns / jumps** (`OVERSHOT_TURN` / `OVERSHOT_DISTANCE` → auto-shortens pulse duration instead of starving torque), **straight-line veer/drift** (`VEER_DRIFT` → learns bounded auto steering trim), **carpet stalls** (`STALLED`), and **wrong turn sign**.
-* Enforces a **frame-edge geofence** (`EDGE_GUARD`) and **obstacle avoidance** (`OBSTACLE_GUARD`) that automatically stops, reverses, or turns back toward the center—and halts immediately if the robot leaves camera view (`TARGET_LOST`).
+### D. Launch Gemini Live 1 Pilot (`pc-radio live-drive`)
 
-#### Tier 2 — Fast Closed-Loop Direct API (`ai-drive`, recommended first!)
-Sends one fresh `320×240` frame + exact ground-truth `(x, y, heading)` telemetry per step to **`gemini-helium`** (`thinking_level="minimal"`), stops crisply between moves to measure actual motion deltas, and auto-corrects errors:
-```bash
-pc-radio ai-drive \
-  --model gemini-helium \
-  --thinking minimal \
-  --goal "Drive the black robot (bright yellow tape marks its FRONT) in a smooth 360-degree circle around the blue hexapod without hitting it or leaving the frame."
-```
-*(Add `--continuous` for bounded pipelined motion; tune caps with `--max-throttle`, `--max-steering`, `--max-hold-s`.)*
+Streams the `640×480` Visual Grounding HUD at `1.0 FPS` over WebSocket to **`gemini-live-1`** (`v1beta`). By default it runs **Mode 1** (`--thinking minimal`, `BLOCKING` motion skills + `NON_BLOCKING` `stop_robot`, `proactive_video=False`) with phase-locked settled HUD handoffs and race-free live operator steering (type nudges like `tighter circle`, `reverse direction`, or `stop` + Enter right in SSH while driving):
 
-#### Tier 3 — Real-Time Streaming Video (`gemini-live-1`)
-Streams live `1.5 fps` video over WebSocket to **Gemini Live 1** (`gemini-live-1`) with the same live guardrail monitoring every frame and tool call. While running, you can type live text instructions + `Enter` right in SSH (e.g. `tighter circle`, `reverse`, or `stop`):
 ```bash
 pc-radio live-drive \
-  --goal "Drive the black robot (bright yellow tape marks its FRONT) in a smooth continuous 360-degree circle around the blue hexapod without colliding or leaving the frame."
+  --goal "Drive the black robot (yellow tape marks its FRONT) in a smooth 360-degree circle around the blue hexapod without colliding or leaving the frame."
 ```
-*(Useful flags: `--model gemini-live-1`, `--fps 1.5`, `--max-seconds 90`, `--max-hold-s 0.55`, `--max-steering 0.50`, `--thinking minimal|low|medium|high`.)*
+*(Useful flags: `--thinking minimal|low`, `--fps 1.0`, `--max-seconds 0` [unlimited], `--marker-color yellow|orange|green|none`, `--obstacle-color none|blue`, `--no-calibrate`, `--no-hud`.)*
 
-#### Tier 1 — Interactive Agentic CLI (`agy`)
-Launch `agy` in `~/pc-radio` and point it at [AGENT_DRIVER.md](AGENT_DRIVER.md). It can call `pc-radio snap`, `pc-radio move --throttle ... --steering ... --seconds ... --snap`, and `pc-radio sequence --moves '[...]' --snap` using the daemon's ~50 ms warm camera.
+### E. Interactive Agentic CLI (`agy`)
+
+Launch `agy` in `~/pc-radio` and point it at [AGENT_DRIVER.md](AGENT_DRIVER.md). It can call any of the closed-loop `pc-radio skill ...` commands (or `pc-radio snap` / `track-check` / `move`) directly against the running daemon.
 
 ---
 

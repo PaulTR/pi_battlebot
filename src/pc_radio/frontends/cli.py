@@ -1,4 +1,4 @@
-"""Command-line interface for pc-radio (teleop, bench-test, AI daemon, Gemini API & Live drivers)."""
+"""Command-line interface for pc-radio (teleop, bench-test, daemon, local skills, and Gemini Live)."""
 
 from __future__ import annotations
 
@@ -11,35 +11,58 @@ from pathlib import Path
 from typing import Any
 
 from pc_radio.core.config import load_robot_config
-from pc_radio.frontends.ai_driver import (
-    DEFAULT_AI_MAX_HOLD_S,
-    DEFAULT_AI_MAX_STEERING,
-    DEFAULT_AI_MAX_THROTTLE,
-    DEFAULT_AI_MODEL,
-    DEFAULT_AI_THINKING_LEVEL,
-    run_fast_ai_driver,
-)
 from pc_radio.frontends.api import BackendName, CombatRobotController
-from pc_radio.frontends.camera import DEFAULT_SNAP_PATH, snap_camera
+from pc_radio.frontends.camera import (
+    DEFAULT_SNAP_PATH,
+    PersistentCamera,
+    read_pi_throttled_status,
+    snap_camera,
+)
 from pc_radio.frontends.daemon import (
     DEFAULT_SOCKET_PATH,
     RadioDaemonServer,
     send_daemon_command,
 )
-from pc_radio.frontends.live_driver import (
-    DEFAULT_LIVE_MAX_HOLD_S,
-    DEFAULT_LIVE_MAX_STEERING,
-    DEFAULT_LIVE_MAX_THROTTLE,
-    LIVE_MODEL,
-    run_live_ai_driver,
-)
+from pc_radio.frontends.hud import DEFAULT_HUD_PATH, render_hud_jpeg
+from pc_radio.frontends.live_driver import LIVE_MODEL, run_live_ai_driver
 from pc_radio.frontends.teleop import run_ssh_teleop
 from pc_radio.frontends.vision_guard import (
     ArenaTracker,
     MarkerColor,
-    compass_label,
-    run_startup_calibration,
+    ObstacleColor,
 )
+
+MARKER_CHOICES = ("yellow", "orange", "green", "magenta", "cyan", "none")
+OBSTACLE_CHOICES = ("none", "blue")
+
+
+def _parse_keepouts_cli(raw_list: list[str] | None) -> list[dict[str, float]]:
+    out: list[dict[str, float]] = []
+    for spec in raw_list or []:
+        parts = [p.strip() for p in spec.split(",")]
+        if len(parts) != 3:
+            raise ValueError(f"Keepout must be 'x,y,radius', got '{spec}'")
+        out.append({"x": float(parts[0]), "y": float(parts[1]), "radius": float(parts[2])})
+    return out
+
+
+def _parse_waypoints_cli(raw: str) -> list[dict[str, float]]:
+    raw = raw.strip()
+    if raw.startswith("["):
+        data = json.loads(raw)
+        if not isinstance(data, list):
+            raise ValueError("JSON waypoints must be a list of {x, y} objects.")
+        return data
+    out: list[dict[str, float]] = []
+    for chunk in raw.split(";"):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        parts = [p.strip() for p in chunk.split(",")]
+        if len(parts) != 2:
+            raise ValueError(f"Waypoint must be 'x,y', got '{chunk}'")
+        out.append({"x": float(parts[0]), "y": float(parts[1])})
+    return out
 
 
 def _cmd_show_config(config_path: Path | None) -> int:
@@ -92,8 +115,20 @@ def _cmd_check_pi(gpio: int) -> int:
     hw_rev = pi.get_hardware_revision()
     pigpio_ver = pi.get_pigpio_version()
     pi.stop()
+    throttled = read_pi_throttled_status()
     print(f"OK: Connected to pigpiod (version {pigpio_ver}, Pi hardware rev 0x{hw_rev:x}).")
     print(f"OK: Ready to output 3.3V DMA PPM on BCM GPIO {gpio}.")
+    if throttled is not None:
+        health = "HEALTHY" if throttled == "0x0" else "WARNING: power/thermal throttling detected!"
+        print(f"Pi power/thermal status (vcgencmd get_throttled): {throttled} ({health})")
+    try:
+        import cv2  # type: ignore[import-not-found]
+        import numpy as np  # type: ignore[import-not-found]
+
+        print(f"OK: OpenCV {cv2.__version__} + NumPy {np.__version__} available (fast V4L2 + <5ms tracker).")
+    except ImportError:
+        print("WARN: python3-opencv / python3-numpy not found in .venv.")
+        print("      Install via apt: sudo apt-get install -y python3-opencv python3-numpy")
     return 0
 
 
@@ -143,7 +178,7 @@ def _snap_prefer_warm_daemon(
     brightness: int | None = None,
     skip_frames: int | None = None,
 ) -> dict[str, Any]:
-    """Use the running daemon's ~50 ms warm camera when available; fall back to fswebcam."""
+    """Use the running daemon's warm camera when available; fall back to fswebcam."""
     if brightness is None and skip_frames is None and socket_path.exists():
         try:
             resp = send_daemon_command(
@@ -182,6 +217,8 @@ def _cmd_daemon(
     max_weapon_s: float,
     settle_s: float,
     enable_camera: bool,
+    marker_color: MarkerColor,
+    obstacle_color: ObstacleColor,
 ) -> int:
     cfg = load_robot_config(config_path)
     controller = CombatRobotController(
@@ -196,18 +233,25 @@ def _cmd_daemon(
         max_weapon_s=max_weapon_s,
         settle_s=settle_s,
         enable_camera=enable_camera,
+        marker_color=marker_color,
+        obstacle_color=obstacle_color,
     )
     daemon.start()
+    st = daemon._status_dict()
     weapon_note = "ALLOWED (bounded)" if allow_weapon else "HARD-LOCKED OFF (CH3=1000us)"
     drive_note = "ARMED" if arm_drive else "DISARMED (run `pc-radio arm` to enable)"
     cam_note = (
-        f"WARM ({cfg.camera.stream_width}x{cfg.camera.stream_height}@{cfg.camera.stream_fps}fps)"
+        f"WARM [{st['camera_backend']}: {st['camera_mode']}]"
         if daemon.camera_ready
-        else "OFF (fallback fswebcam)"
+        else f"OFF ({st['camera_error'] or 'disabled'})"
     )
     print(f"pc-radio daemon listening on {socket_path}")
     print(f"  Backend: {backend} | Drive: {drive_note} | Weapon: {weapon_note}")
-    print(f"  Camera:  {cam_note} | Max burst: <= {max_move_s:.2f}s | settle={settle_s:.2f}s")
+    print(f"  Camera:  {cam_note}")
+    print(
+        f"  Tracker: marker={marker_color}, obstacle={obstacle_color} | "
+        f"Max burst: <= {max_move_s:.2f}s | Throttled: {st['throttled'] or 'n/a'}"
+    )
     print("  Press Ctrl-C (or flip FS-i6 SwD UP) anytime to stop safely.")
     try:
         while True:
@@ -220,78 +264,176 @@ def _cmd_daemon(
     return 0
 
 
+def _cmd_camera_bench(
+    config_path: Path | None,
+    socket_path: Path,
+    seconds: float,
+    marker_color: MarkerColor,
+    obstacle_color: ObstacleColor,
+) -> int:
+    """Measure live camera FPS, frame age, tracker ms, TX jitter, and Pi power flags."""
+    if socket_path.exists():
+        resp = send_daemon_command(
+            {
+                "cmd": "camera_bench",
+                "seconds": seconds,
+                "marker_color": marker_color,
+                "obstacle_color": obstacle_color,
+            },
+            socket_path=socket_path,
+            timeout_s=max(15.0, seconds + 10.0),
+        )
+        print(json.dumps(resp, indent=2))
+        return 0 if resp.get("ok") else 1
+
+    cfg = load_robot_config(config_path)
+    cam = PersistentCamera(cfg.camera)
+    tracker = ArenaTracker(marker_color=marker_color, obstacle_color=obstacle_color)
+    cam.start()
+    try:
+        t0 = time.monotonic()
+        ages_ms: list[float] = []
+        track_ms: list[float] = []
+        last_seq = -1
+        while (time.monotonic() - t0) < seconds:
+            frame = cam.get_latest_frame(wait_fresh=True, min_new_frames=1, timeout_s=0.5)
+            if frame.seq == last_seq:
+                continue
+            last_seq = frame.seq
+            ages_ms.append(frame.age_ms)
+            t_tr = time.monotonic()
+            tracker.observe_frame(frame)
+            track_ms.append((time.monotonic() - t_tr) * 1000.0)
+        elapsed = max(0.001, time.monotonic() - t0)
+        ages_sorted = sorted(ages_ms)
+        track_sorted = sorted(track_ms)
+
+        def pct(vals: list[float], p: float) -> float:
+            if not vals:
+                return 0.0
+            return round(vals[min(len(vals) - 1, int(round(p * (len(vals) - 1))))], 2)
+
+        out = {
+            "ok": True,
+            "seconds": round(elapsed, 2),
+            "frames_sampled": len(ages_ms),
+            "measured_fps": round(len(ages_ms) / elapsed, 1),
+            "camera_fps": cam.measured_fps,
+            "camera_backend": cam.backend_name,
+            "camera_mode": cam.negotiated_mode,
+            "frame_age_p50_ms": pct(ages_sorted, 0.50),
+            "frame_age_p95_ms": pct(ages_sorted, 0.95),
+            "tracker_p50_ms": pct(track_sorted, 0.50),
+            "tracker_p95_ms": pct(track_sorted, 0.95),
+            "throttled": read_pi_throttled_status(),
+        }
+        print(json.dumps(out, indent=2))
+        return 0
+    finally:
+        cam.stop()
+
+
 def _cmd_track_check(
     config_path: Path | None,
     socket_path: Path,
     image_path: Path | None,
     marker_color: MarkerColor,
+    obstacle_color: ObstacleColor,
+    hud_out: Path | None,
 ) -> int:
-    """Inspect a live snap (or JPEG file) with ArenaTracker and print detected robot/obstacle state."""
+    """Inspect a live frame or JPEG with ArenaTracker v2 and optionally save a 640x480 HUD preview."""
+    obs_dict: dict[str, Any] | None = None
+    jpeg_bytes: bytes | None = None
+    hud_state: dict[str, Any] = {}
+    frame_age_ms: float | None = None
+    tracker_ms: float | None = None
+    source = ""
+
     if image_path is not None:
         jpeg_bytes = image_path.read_bytes()
         source = str(image_path)
-    else:
-        snap_resp = _snap_prefer_warm_daemon(config_path, DEFAULT_SNAP_PATH, socket_path)
-        if not snap_resp.get("ok"):
-            print(json.dumps(snap_resp))
-            return 1
-        jpeg_bytes = Path(str(snap_resp["path"])).read_bytes()
-        source = f"{snap_resp['path']} ({snap_resp.get('source', 'camera')})"
-
-    tracker = ArenaTracker(marker_color=marker_color)
-    obs = tracker.observe_jpeg(jpeg_bytes)
-    if obs is None:
-        print(
-            json.dumps(
+    elif socket_path.exists():
+        try:
+            resp = send_daemon_command(
                 {
-                    "ok": False,
-                    "error": "Could not decode JPEG (install pillow or ffmpeg).",
-                    "source": source,
-                }
+                    "cmd": "observe",
+                    "wait_fresh": True,
+                    "include_base64": hud_out is not None,
+                    "marker_color": marker_color,
+                    "obstacle_color": obstacle_color,
+                },
+                socket_path=socket_path,
+                timeout_s=5.0,
             )
-        )
-        return 1
+            if resp.get("ok") and resp.get("observation") is not None:
+                obs_dict = resp["observation"]
+                hud_state = resp.get("hud_state") or {}
+                frame_age_ms = resp.get("frame_age_ms")
+                tracker_ms = resp.get("tracker_ms")
+                source = f"daemon ({resp.get('camera_backend', 'camera')})"
+                if "jpeg_b64" in resp:
+                    jpeg_bytes = base64.b64decode(resp["jpeg_b64"])
+        except Exception:
+            pass
 
-    print(
-        json.dumps(
-            {
-                "ok": True,
-                "source": source,
-                "marker_color": marker_color,
-                "robot_detected": obs.robot_detected,
-                "robot_pos": [obs.robot_x, obs.robot_y] if obs.robot_detected else None,
-                "marker_detected": obs.marker_detected,
-                "marker_pos": [obs.marker_x, obs.marker_y] if obs.marker_detected else None,
-                "marker_pixels": obs.marker_pixels,
-                "chassis_pixels": obs.chassis_pixels,
-                "heading_deg": obs.heading_deg,
-                "heading_compass": compass_label(obs.heading_deg),
-                "min_edge_margin": round(obs.min_edge_margin, 4)
-                if obs.min_edge_margin is not None
-                else None,
-                "obstacle_detected": obs.obstacle_detected,
-                "obstacle_pos": [obs.obstacle_x, obs.obstacle_y]
-                if obs.obstacle_detected
-                else None,
-                "obstacle_radius": obs.obstacle_radius,
-                "obstacle_distance": round(obs.obstacle_distance, 4)
-                if obs.obstacle_distance is not None
-                else None,
-                "median_luma": obs.median_luma,
-            },
-            indent=2,
+    if obs_dict is None:
+        if jpeg_bytes is None:
+            snap_resp = _snap_prefer_warm_daemon(config_path, DEFAULT_SNAP_PATH, socket_path)
+            if not snap_resp.get("ok"):
+                print(json.dumps(snap_resp))
+                return 1
+            jpeg_bytes = Path(str(snap_resp["path"])).read_bytes()
+            source = f"{snap_resp['path']} ({snap_resp.get('source', 'camera')})"
+        tracker = ArenaTracker(marker_color=marker_color, obstacle_color=obstacle_color)
+        t0 = time.monotonic()
+        obs = tracker.observe_jpeg(jpeg_bytes)
+        tracker_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        if obs is None:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": "Could not decode JPEG (install python3-opencv or ffmpeg).",
+                        "source": source,
+                    }
+                )
+            )
+            return 1
+        obs_dict = obs.to_dict()
+
+    saved_hud: str | None = None
+    if hud_out is not None and jpeg_bytes is not None:
+        render_hud_jpeg(
+            jpeg_bytes,
+            obs_dict,
+            skill_status=str(hud_state.get("skill_status", "TRACK_CHECK")),
+            frame_age_ms=float(frame_age_ms) if frame_age_ms is not None else None,
+            save_path=hud_out,
         )
-    )
+        saved_hud = str(hud_out)
+
+    out: dict[str, Any] = {
+        "ok": True,
+        "source": source,
+        "marker_color": marker_color,
+        "obstacle_color": obstacle_color,
+        "tracker_ms": tracker_ms,
+        **obs_dict,
+    }
+    if saved_hud is not None:
+        out["hud_path"] = saved_hud
+    print(json.dumps(out, indent=2))
     return 0
 
 
 def _cmd_calibrate(
     socket_path: Path,
     marker_color: MarkerColor,
+    obstacle_color: ObstacleColor,
     throttle: float,
     steering: float,
 ) -> int:
-    """Run standalone 3-pulse closed-loop floor/battery calibration via running daemon."""
+    """Run exact 4-pulse closed-loop floor/battery calibration inside the running daemon."""
     status = send_daemon_command({"cmd": "status"}, socket_path=socket_path)
     if not status.get("ok"):
         print(json.dumps(status))
@@ -302,34 +444,92 @@ def _cmd_calibrate(
             print(json.dumps(arm_resp))
             return 1
 
-    def _snap_bytes() -> bytes:
-        resp = send_daemon_command(
-            {"cmd": "snap", "wait_fresh": True, "include_base64": True},
-            socket_path=socket_path,
-            timeout_s=5.0,
-        )
-        if not resp.get("ok") or "jpeg_b64" not in resp:
-            raise RuntimeError(f"Daemon snap failed: {resp.get('error', 'unknown')}")
-        return base64.b64decode(resp["jpeg_b64"])
-
-    cal = run_startup_calibration(
-        ArenaTracker(marker_color=marker_color),
-        _snap_bytes,
-        lambda payload: send_daemon_command(payload, socket_path=socket_path, timeout_s=10.0),
-        cal_throttle=throttle,
-        cal_steering=steering,
-        verbose=True,
+    resp = send_daemon_command(
+        {
+            "cmd": "calibrate",
+            "marker_color": marker_color,
+            "obstacle_color": obstacle_color,
+            "cal_throttle": throttle,
+            "cal_steering": steering,
+        },
+        socket_path=socket_path,
+        timeout_s=20.0,
     )
-    if cal is None:
+    if not resp.get("ok"):
+        print(json.dumps(resp, indent=2))
         return 1
-    print(cal.format_for_prompt())
+    if resp.get("summary"):
+        print(resp["summary"])
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "calibration": resp.get("calibration"),
+                "kinematics": resp.get("kinematics"),
+                "tx_stats": resp.get("tx_stats"),
+            },
+            indent=2,
+        )
+    )
     return 0
+
+
+def _cmd_skill(args: argparse.Namespace) -> int:
+    """Execute one standalone closed-loop motion skill via daemon (for Stages 3-4 bench testing)."""
+    sub = args.skill_cmd
+    if sub == "cancel":
+        code, resp = _cmd_daemon_rpc({"cmd": "cancel_skill"}, socket_path=args.socket)
+        print(json.dumps(resp, indent=2))
+        return code
+
+    skill_args: dict[str, Any] = {}
+    if sub == "turn-to":
+        skill_name = "turn_to_heading"
+        skill_args = {"target_deg": args.deg, "tolerance_deg": args.tol}
+    elif sub == "turn-by":
+        skill_name = "turn_by"
+        skill_args = {"delta_deg": args.deg}
+    elif sub == "move-rel":
+        skill_name = "move_relative"
+        skill_args = {"distance": args.distance, "allow_contact": args.allow_contact}
+    elif sub == "drive-to":
+        skill_name = "drive_to"
+        skill_args = {
+            "x": args.x,
+            "y": args.y,
+            "arrival_radius": args.radius,
+            "final_heading_deg": args.heading,
+            "reverse": args.reverse,
+            "keepout_circles": _parse_keepouts_cli(args.keepout),
+            "allow_contact": args.allow_contact,
+        }
+    elif sub == "waypoints":
+        skill_name = "follow_waypoints"
+        skill_args = {
+            "waypoints": _parse_waypoints_cli(args.points),
+            "waypoint_radius": args.radius,
+            "keepout_circles": _parse_keepouts_cli(args.keepout),
+            "total_timeout_s": args.timeout,
+        }
+    else:
+        raise ValueError(f"Unsupported skill subcommand: {sub}")
+
+    payload: dict[str, Any] = {
+        "cmd": "run_skill",
+        "skill": skill_name,
+        "args": skill_args,
+        "marker_color": args.marker_color,
+        "obstacle_color": args.obstacle_color,
+    }
+    code, resp = _cmd_daemon_rpc(payload, socket_path=args.socket, timeout_s=20.0)
+    print(json.dumps(resp, indent=2))
+    return code
 
 
 def _cmd_daemon_rpc(
     payload: dict[str, object],
     socket_path: Path,
-    timeout_s: float = 10.0,
+    timeout_s: float = 15.0,
 ) -> tuple[int, dict[str, Any]]:
     resp = send_daemon_command(payload, socket_path=socket_path, timeout_s=timeout_s)
     return (0 if resp.get("ok") else 1), resp
@@ -338,7 +538,7 @@ def _cmd_daemon_rpc(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pc-radio",
-        description="Raspberry Pi -> FlySky FS-i6 Trainer PPM battlebot controller (Teleop & AI)",
+        description="Raspberry Pi -> FlySky FS-i6 Trainer PPM battlebot controller (Teleop, Skills & Gemini Live)",
     )
     parser.add_argument(
         "-c",
@@ -357,7 +557,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("show-config", help="Print validated robot channel, safety, and camera config")
 
-    p_check = sub.add_parser("check-pi", help="Verify pigpiod daemon and GPIO readiness on Pi")
+    p_check = sub.add_parser("check-pi", help="Verify pigpiod, OpenCV/NumPy, and Pi power health")
     p_check.add_argument("--gpio", type=int, default=18, help="BCM GPIO pin (default: 18)")
 
     p_teleop = sub.add_parser("teleop", help="Launch interactive SSH terminal teleop")
@@ -373,7 +573,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_bench.add_argument("--step-seconds", type=float, default=0.75)
 
-    p_snap = sub.add_parser("snap", help="Capture a USB webcam JPEG (~50ms warm daemon or fswebcam)")
+    p_snap = sub.add_parser("snap", help="Capture a USB webcam JPEG (warm daemon or fswebcam)")
     p_snap.add_argument(
         "output",
         nargs="?",
@@ -381,12 +581,20 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_SNAP_PATH,
         help=f"Output JPEG path (default: {DEFAULT_SNAP_PATH})",
     )
-    p_snap.add_argument("--brightness", type=int, default=None, help="Override V4L2 brightness (forces cold snap)")
+    p_snap.add_argument("--brightness", type=int, default=None, help="Override V4L2 brightness (cold snap)")
     p_snap.add_argument("--skip", type=int, default=None, help="Override fswebcam warmup skip frames")
+
+    p_cbench = sub.add_parser(
+        "camera-bench",
+        help="Benchmark camera FPS, frame age, tracker ms, TX jitter, and Pi throttling",
+    )
+    p_cbench.add_argument("--seconds", type=float, default=5.0, help="Soak duration (default: 5s)")
+    p_cbench.add_argument("--marker-color", choices=MARKER_CHOICES, default="yellow")
+    p_cbench.add_argument("--obstacle-color", choices=OBSTACLE_CHOICES, default="none")
 
     p_daemon = sub.add_parser(
         "daemon",
-        help="Run background 50 Hz PPM + warm camera safety daemon for AI agent control",
+        help="Run background 50 Hz PPM + warm V4L2 camera + local closed-loop motion skill daemon",
     )
     p_daemon.add_argument("--backend", choices=("pigpio", "mock"), default="pigpio")
     p_daemon.add_argument(
@@ -402,36 +610,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_daemon.add_argument(
         "--no-camera",
         action="store_true",
-        help="Disable persistent warm ffmpeg camera inside the daemon",
+        help="Disable persistent warm camera inside the daemon",
     )
+    p_daemon.add_argument("--marker-color", choices=MARKER_CHOICES, default="yellow")
+    p_daemon.add_argument("--obstacle-color", choices=OBSTACLE_CHOICES, default="none")
     p_daemon.add_argument("--max-move-s", type=float, default=1.5)
     p_daemon.add_argument("--max-weapon-s", type=float, default=1.5)
-    p_daemon.add_argument("--settle-s", type=float, default=0.45)
+    p_daemon.add_argument("--settle-s", type=float, default=0.25)
 
     p_move = sub.add_parser(
         "move",
-        help="Execute one bounded drive burst (straight or curved arc) via daemon and auto-stop",
+        help="Execute one exact frame-counted drive burst via daemon and auto-stop",
     )
     p_move.add_argument("--throttle", type=float, default=0.0, help="Forward (+1) to Reverse (-1)")
-    p_move.add_argument("--steering", type=float, default=0.0, help="Right (+1) to Left (-1)")
-    p_move.add_argument("--seconds", type=float, default=0.35, help="Burst duration (default: 0.35s)")
+    p_move.add_argument("--steering", type=float, default=0.0, help="CW (+1) to CCW (-1)")
+    p_move.add_argument("--seconds", type=float, default=0.20, help="Burst duration (default: 0.20s)")
     p_move.add_argument(
         "--snap",
         nargs="?",
         const=DEFAULT_SNAP_PATH,
         default=None,
         type=Path,
-        help="Capture a fresh warm JPEG right after stopping (default: /tmp/battlebot_view.jpg)",
+        help="Capture a fresh warm JPEG right after stopping",
     )
 
     p_seq = sub.add_parser(
         "sequence",
-        help="Execute chained back-to-back curved/straight segments without pausing between them",
+        help="Execute chained back-to-back drive segments without pausing between them",
     )
     p_seq.add_argument(
         "--moves",
         required=True,
-        help='JSON array, e.g. \'[{"throttle":0.85,"steering":0.45,"seconds":0.6},{"throttle":0.85,"steering":0.0,"seconds":0.4}]\'',
+        help='JSON array, e.g. \'[{"throttle":0.80,"steering":0.0,"seconds":0.25}]\'',
     )
     p_seq.add_argument(
         "--snap",
@@ -444,161 +654,106 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_track = sub.add_parser(
         "track-check",
-        help="Verify yellow front tape, robot heading, and blue obstacle detection on a live frame or JPEG",
+        help="Inspect live/JPEG ArenaTracker v2 lock & save 640x480 Visual Grounding HUD preview",
     )
     p_track.add_argument(
         "image",
         nargs="?",
         type=Path,
         default=None,
-        help="Optional JPEG file to analyze (defaults to snapping a live camera frame)",
+        help="Optional JPEG file to analyze (defaults to live camera frame)",
     )
+    p_track.add_argument("--marker-color", choices=MARKER_CHOICES, default="yellow")
+    p_track.add_argument("--obstacle-color", choices=OBSTACLE_CHOICES, default="none")
     p_track.add_argument(
-        "--marker-color",
-        choices=("yellow", "orange", "green", "none"),
-        default="yellow",
-        help="Front tape marker color (default: yellow)",
+        "--hud-out",
+        type=Path,
+        default=DEFAULT_HUD_PATH,
+        help=f"Save 640x480 HUD preview JPEG (default: {DEFAULT_HUD_PATH})",
     )
+    p_track.add_argument("--no-hud", action="store_true", help="Skip saving HUD preview JPEG")
 
     p_cal = sub.add_parser(
         "calibrate",
-        help="Run standalone 3-pulse floor/battery calibration (CW turn, CCW turn, safe straight step)",
+        help="Run exact 4-pulse floor/battery calibration (CW, CCW, safe straight out & back)",
     )
-    p_cal.add_argument(
-        "--marker-color",
-        choices=("yellow", "orange", "green", "none"),
-        default="yellow",
-    )
+    p_cal.add_argument("--marker-color", choices=MARKER_CHOICES, default="yellow")
+    p_cal.add_argument("--obstacle-color", choices=OBSTACLE_CHOICES, default="none")
     p_cal.add_argument("--throttle", type=float, default=0.85)
     p_cal.add_argument("--steering", type=float, default=0.85)
 
-    p_ai = sub.add_parser(
-        "ai-drive",
-        help="Tier 2: Fast direct Gemini Interactions API vision loop with closed-loop error guardrails",
+    p_skill = sub.add_parser(
+        "skill",
+        help="Run a standalone local closed-loop motion skill on the daemon (no VLM)",
     )
-    p_ai.add_argument(
-        "--goal",
-        default="Drive the robot in a smooth, complete 360-degree circle around the blue hexapod without colliding or leaving the camera frame.",
-        help="Natural-language driving goal",
+    p_skill.add_argument("--marker-color", choices=MARKER_CHOICES, default="yellow")
+    p_skill.add_argument("--obstacle-color", choices=OBSTACLE_CHOICES, default="none")
+    skill_sub = p_skill.add_subparsers(dest="skill_cmd", required=True)
+
+    ps_tt = skill_sub.add_parser("turn-to", help="Closed-loop spot-turn to absolute HUD heading")
+    ps_tt.add_argument("--deg", type=float, required=True, help="Target heading [-180..180] (0=R, +90=D, -90=U)")
+    ps_tt.add_argument("--tol", type=float, default=12.0, help="Tolerance degrees (default: 12)")
+
+    ps_tb = skill_sub.add_parser("turn-by", help="Relative spot-turn (+CW, -CCW); works markerless")
+    ps_tb.add_argument("--deg", type=float, required=True, help="Relative degrees [-180..180]")
+
+    ps_mr = skill_sub.add_parser("move-rel", help="Move straight forward (+) or reverse (-)")
+    ps_mr.add_argument("--distance", type=float, required=True, help="Frame-width units [-0.45..+0.45]")
+    ps_mr.add_argument("--allow-contact", action="store_true")
+
+    ps_dt = skill_sub.add_parser("drive-to", help="Closed-loop drive to normalized HUD point (x, y)")
+    ps_dt.add_argument("--x", type=float, required=True, help="Target X [0.08..0.92]")
+    ps_dt.add_argument("--y", type=float, required=True, help="Target Y [0.08..0.92]")
+    ps_dt.add_argument("--radius", type=float, default=0.06, help="Arrival radius (default: 0.06)")
+    ps_dt.add_argument("--heading", type=float, default=None, help="Optional final heading deg")
+    ps_dt.add_argument("--reverse", action="store_true")
+    ps_dt.add_argument("--keepout", action="append", help="Keepout circle 'x,y,radius' (repeatable)")
+    ps_dt.add_argument("--allow-contact", action="store_true")
+
+    ps_wp = skill_sub.add_parser("waypoints", help="Follow up to 4 HUD waypoints (<=8.0s wall cap)")
+    ps_wp.add_argument(
+        "--points",
+        required=True,
+        help="Semicolon-separated 'x1,y1;x2,y2;...' or JSON array",
     )
-    p_ai.add_argument(
-        "--model",
-        default=DEFAULT_AI_MODEL,
-        help=f"Gemini model ID (default: {DEFAULT_AI_MODEL})",
-    )
-    p_ai.add_argument(
-        "--thinking",
-        choices=("minimal", "low", "medium", "high", "xhigh"),
-        default=DEFAULT_AI_THINKING_LEVEL,
-        help=f"Gemini thinking level (default: {DEFAULT_AI_THINKING_LEVEL} for fastest real-time driving)",
-    )
-    p_ai.add_argument(
-        "--max-steps",
-        type=int,
-        default=0,
-        help="Optional step cap (default: 0 = unlimited until goal complete or Ctrl-C)",
-    )
-    p_ai.add_argument(
-        "--max-hold-s",
-        type=float,
-        default=DEFAULT_AI_MAX_HOLD_S,
-        help=f"Max single-move burst/hold duration in seconds (default: {DEFAULT_AI_MAX_HOLD_S})",
-    )
-    p_ai.add_argument(
-        "--max-throttle",
-        type=float,
-        default=DEFAULT_AI_MAX_THROTTLE,
-        help=f"AI forward/reverse throttle cap [0.1..1.0] (default: {DEFAULT_AI_MAX_THROTTLE})",
-    )
-    p_ai.add_argument(
-        "--max-steering",
-        type=float,
-        default=DEFAULT_AI_MAX_STEERING,
-        help=f"AI CW/CCW steering cap [0.1..1.0] (default: {DEFAULT_AI_MAX_STEERING})",
-    )
-    p_ai.add_argument(
-        "--marker-color",
-        choices=("yellow", "orange", "green", "none"),
-        default="yellow",
-        help="Front tape marker color tracked by the error-correction guardrail (default: yellow)",
-    )
-    p_ai.add_argument(
-        "--no-guard",
-        action="store_true",
-        help="Disable visual tracker error detection & frame-edge guardrails (keeps speed clamps)",
-    )
-    p_ai.add_argument(
-        "--no-calibrate",
-        action="store_true",
-        help="Skip the 3-pulse startup self-calibration step",
-    )
-    p_ai.add_argument(
-        "--continuous",
-        action="store_true",
-        help="Pipeline non-blocking bursts (bounded <= max-hold-s) instead of crisp stop-and-verify steps",
-    )
-    p_ai.add_argument(
-        "--step-mode",
-        action="store_true",
-        help="Explicitly run crisp stop-and-verify steps (default)",
-    )
+    ps_wp.add_argument("--radius", type=float, default=0.07)
+    ps_wp.add_argument("--keepout", action="append", help="Keepout circle 'x,y,radius' (repeatable)")
+    ps_wp.add_argument("--timeout", type=float, default=8.0)
+
+    skill_sub.add_parser("cancel", help="Immediately cancel any running skill without ESTOP")
 
     p_live = sub.add_parser(
         "live-drive",
-        help="Tier 3: Real-time streaming Gemini Live 1 (`gemini-live-1`) WebSocket pilot with error guardrails",
+        help="Gemini Live 1 (`gemini-live-1`) visual pilot driving via local closed-loop skills + 640x480 HUD",
     )
     p_live.add_argument(
         "--goal",
-        default="Drive the robot in a smooth, continuous 360-degree circle around the blue hexapod without hitting it or leaving the camera view.",
-        help="Natural-language driving goal",
+        required=True,
+        help="Natural-language mission goal (e.g. 'Drive in a smooth 360-degree circle around the blue hexapod without colliding or leaving the frame.')",
     )
     p_live.add_argument("--model", default=LIVE_MODEL, help=f"Live API model (default: {LIVE_MODEL})")
-    p_live.add_argument("--fps", type=float, default=1.5, help="Video stream FPS to Gemini Live (default: 1.5)")
+    p_live.add_argument("--fps", type=float, default=1.0, help="HUD video stream FPS (default: 1.0)")
     p_live.add_argument(
         "--max-seconds",
         type=float,
         default=0.0,
-        help="Optional session duration cap in seconds (default: 0 = unlimited until goal complete or Ctrl-C)",
-    )
-    p_live.add_argument(
-        "--max-hold-s",
-        type=float,
-        default=DEFAULT_LIVE_MAX_HOLD_S,
-        help=f"Per-command watchdog hold cap in seconds (default: {DEFAULT_LIVE_MAX_HOLD_S})",
-    )
-    p_live.add_argument(
-        "--max-throttle",
-        type=float,
-        default=DEFAULT_LIVE_MAX_THROTTLE,
-        help=f"AI forward/reverse throttle cap [0.1..1.0] (default: {DEFAULT_LIVE_MAX_THROTTLE})",
-    )
-    p_live.add_argument(
-        "--max-steering",
-        type=float,
-        default=DEFAULT_LIVE_MAX_STEERING,
-        help=f"AI CW/CCW steering cap [0.1..1.0] (default: {DEFAULT_LIVE_MAX_STEERING})",
-    )
-    p_live.add_argument(
-        "--marker-color",
-        choices=("yellow", "orange", "green", "none"),
-        default="yellow",
-        help="Front tape marker color tracked by the error-correction guardrail (default: yellow)",
-    )
-    p_live.add_argument(
-        "--no-guard",
-        action="store_true",
-        help="Disable visual tracker error detection & frame-edge guardrails (keeps speed clamps)",
-    )
-    p_live.add_argument(
-        "--no-calibrate",
-        action="store_true",
-        help="Skip the 3-pulse startup self-calibration step",
+        help="Optional session cap in seconds (default: 0 = unlimited until task_complete or Ctrl-C)",
     )
     p_live.add_argument(
         "--thinking",
-        choices=("minimal", "low", "medium", "high"),
+        choices=("minimal", "low"),
         default="minimal",
-        help="Gemini Live thinking level (minimal = lowest latency)",
+        help="minimal = Mode 1 (BLOCKING skills, lowest latency); low = Mode 2 (NON_BLOCKING reasoning)",
+    )
+    p_live.add_argument("--marker-color", choices=MARKER_CHOICES, default="yellow")
+    p_live.add_argument("--obstacle-color", choices=OBSTACLE_CHOICES, default="none")
+    p_live.add_argument("--no-calibrate", action="store_true", help="Skip 4-pulse startup self-calibration")
+    p_live.add_argument("--no-hud", action="store_true", help="Send raw frames without 640x480 HUD overlay")
+    p_live.add_argument(
+        "--hud-out",
+        type=Path,
+        default=DEFAULT_HUD_PATH,
+        help=f"Path to continuously save latest HUD JPEG (default: {DEFAULT_HUD_PATH})",
     )
 
     p_weapon = sub.add_parser(
@@ -646,6 +801,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(snap_resp))
         return 0 if snap_resp.get("ok") else 1
+    if args.command == "camera-bench":
+        return _cmd_camera_bench(
+            config_path=args.config,
+            socket_path=args.socket,
+            seconds=args.seconds,
+            marker_color=args.marker_color,
+            obstacle_color=args.obstacle_color,
+        )
     if args.command == "daemon":
         return _cmd_daemon(
             config_path=args.config,
@@ -657,6 +820,8 @@ def main(argv: list[str] | None = None) -> int:
             max_weapon_s=args.max_weapon_s,
             settle_s=args.settle_s,
             enable_camera=not args.no_camera,
+            marker_color=args.marker_color,
+            obstacle_color=args.obstacle_color,
         )
     if args.command == "move":
         code, resp = _cmd_daemon_rpc(
@@ -690,32 +855,19 @@ def main(argv: list[str] | None = None) -> int:
             socket_path=args.socket,
             image_path=args.image,
             marker_color=args.marker_color,
+            obstacle_color=args.obstacle_color,
+            hud_out=None if args.no_hud else args.hud_out,
         )
     if args.command == "calibrate":
         return _cmd_calibrate(
             socket_path=args.socket,
             marker_color=args.marker_color,
+            obstacle_color=args.obstacle_color,
             throttle=args.throttle,
             steering=args.steering,
         )
-    if args.command == "ai-drive":
-        cfg = load_robot_config(args.config)
-        run_fast_ai_driver(
-            goal=args.goal,
-            config=cfg,
-            model=args.model,
-            thinking_level=args.thinking,
-            socket_path=args.socket,
-            max_steps=args.max_steps,
-            continuous=bool(args.continuous and not args.step_mode),
-            max_hold_s=args.max_hold_s,
-            max_throttle=args.max_throttle,
-            max_steering=args.max_steering,
-            enable_guard=not args.no_guard,
-            calibrate=not args.no_calibrate,
-            marker_color=args.marker_color,
-        )
-        return 0
+    if args.command == "skill":
+        return _cmd_skill(args)
     if args.command == "live-drive":
         cfg = load_robot_config(args.config)
         run_live_ai_driver(
@@ -725,13 +877,12 @@ def main(argv: list[str] | None = None) -> int:
             socket_path=args.socket,
             video_fps=args.fps,
             max_duration_s=args.max_seconds,
-            max_hold_s=args.max_hold_s,
-            max_throttle=args.max_throttle,
-            max_steering=args.max_steering,
             thinking_level=args.thinking,
-            enable_guard=not args.no_guard,
             calibrate=not args.no_calibrate,
+            enable_hud=not args.no_hud,
+            hud_path=None if args.no_hud else args.hud_out,
             marker_color=args.marker_color,
+            obstacle_color=args.obstacle_color,
         )
         return 0
     if args.command == "weapon":

@@ -33,6 +33,9 @@ class SafetyController:
         self._steering = 0.0
         self._throttle = 0.0
         self._weapon = 0.0
+        self._pulse_throttle = 0.0
+        self._pulse_steering = 0.0
+        self._pulse_frames_remaining = 0
         self._last_throttle_input_s = 0.0
         self._last_steering_input_s = 0.0
         self._last_step_s = time.monotonic()
@@ -54,6 +57,45 @@ class SafetyController:
         with self._lock:
             return self._weapon_armed
 
+    @property
+    def pulse_active(self) -> bool:
+        with self._lock:
+            return self._pulse_frames_remaining > 0
+
+    @property
+    def pulse_frames_remaining(self) -> int:
+        with self._lock:
+            return self._pulse_frames_remaining
+
+    def start_pulse(self, throttle: float, steering: float, n_frames: int) -> None:
+        """Queue an exact frame-counted drive pulse (each frame = 20 ms at 50 Hz).
+
+        After `n_frames` stepped frames clock out, drive automatically snaps to neutral (0.0, 0.0)
+        on the very next frame with zero timer-polling or burst-quantization jitter.
+        """
+        frames = int(n_frames)
+        if frames < 1:
+            raise ValueError(f"n_frames must be >= 1, got {n_frames}")
+        with self._lock:
+            if self._state != SafetyState.ARMED:
+                raise SafetyInterlockError(
+                    f"Cannot start pulse in state {self._state.value}; arm drive first."
+                )
+            self._pulse_throttle = clamp_float(float(throttle), -1.0, 1.0)
+            self._pulse_steering = clamp_float(float(steering), -1.0, 1.0)
+            self._pulse_frames_remaining = frames
+            self._throttle = 0.0
+            self._steering = 0.0
+
+    def cancel_pulse(self) -> None:
+        """Immediately abort any active frame-counted pulse and snap drive to neutral."""
+        with self._lock:
+            self._pulse_frames_remaining = 0
+            self._pulse_throttle = 0.0
+            self._pulse_steering = 0.0
+            self._throttle = 0.0
+            self._steering = 0.0
+
     def enable_drive_deadman(self, enabled: bool) -> None:
         """Enable automatic per-axis drive-zeroing if inputs stop arriving (useful for SSH teleop)."""
         with self._lock:
@@ -67,6 +109,9 @@ class SafetyController:
         """Set normalized throttle [-1..1] and steering [-1..1]."""
         with self._lock:
             now = time.monotonic()
+            self._pulse_frames_remaining = 0
+            self._pulse_throttle = 0.0
+            self._pulse_steering = 0.0
             self._throttle = clamp_float(float(throttle), -1.0, 1.0)
             self._steering = clamp_float(float(steering), -1.0, 1.0)
             self._last_throttle_input_s = now
@@ -75,12 +120,14 @@ class SafetyController:
     def set_throttle(self, throttle: float) -> None:
         """Set normalized throttle [-1..1] without clearing active steering."""
         with self._lock:
+            self._pulse_frames_remaining = 0
             self._throttle = clamp_float(float(throttle), -1.0, 1.0)
             self._last_throttle_input_s = time.monotonic()
 
     def set_steering(self, steering: float) -> None:
         """Set normalized steering [-1..1] without clearing active throttle."""
         with self._lock:
+            self._pulse_frames_remaining = 0
             self._steering = clamp_float(float(steering), -1.0, 1.0)
             self._last_steering_input_s = time.monotonic()
 
@@ -143,6 +190,9 @@ class SafetyController:
             if self._state != SafetyState.ESTOP:
                 self._state = SafetyState.DISARMED
             self._weapon_armed = False
+            self._pulse_frames_remaining = 0
+            self._pulse_throttle = 0.0
+            self._pulse_steering = 0.0
             self._throttle = 0.0
             self._steering = 0.0
             self._weapon = 0.0
@@ -153,6 +203,9 @@ class SafetyController:
         with self._lock:
             self._state = SafetyState.ESTOP
             self._weapon_armed = False
+            self._pulse_frames_remaining = 0
+            self._pulse_throttle = 0.0
+            self._pulse_steering = 0.0
             self._throttle = 0.0
             self._steering = 0.0
             self._weapon = 0.0
@@ -189,16 +242,25 @@ class SafetyController:
                     seq=self._seq,
                 )
 
-            # Enforce independent SSH teleop throttle & steering pulse deadmans
-            throttle_cmd = self._throttle
-            steering_cmd = self._steering
-            if self._drive_deadman_enabled:
-                if (now - self._last_throttle_input_s) > self._config.safety.throttle_deadman_s:
-                    throttle_cmd = 0.0
-                    self._throttle = 0.0
-                if (now - self._last_steering_input_s) > self._config.safety.steering_deadman_s:
-                    steering_cmd = 0.0
-                    self._steering = 0.0
+            # Active frame-counted pulse overrides continuous drive targets cleanly for exact N frames
+            if self._pulse_frames_remaining > 0:
+                throttle_cmd = self._pulse_throttle
+                steering_cmd = self._pulse_steering
+                self._pulse_frames_remaining -= 1
+                if self._pulse_frames_remaining == 0:
+                    self._pulse_throttle = 0.0
+                    self._pulse_steering = 0.0
+            else:
+                # Enforce independent SSH teleop throttle & steering pulse deadmans
+                throttle_cmd = self._throttle
+                steering_cmd = self._steering
+                if self._drive_deadman_enabled:
+                    if (now - self._last_throttle_input_s) > self._config.safety.throttle_deadman_s:
+                        throttle_cmd = 0.0
+                        self._throttle = 0.0
+                    if (now - self._last_steering_input_s) > self._config.safety.steering_deadman_s:
+                        steering_cmd = 0.0
+                        self._steering = 0.0
 
             next_us = list(safe_us)
 

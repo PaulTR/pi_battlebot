@@ -6,9 +6,9 @@ set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-echo "==> Updating apt and installing base packages..."
+echo "==> Updating apt and installing base packages (including prebuilt OpenCV + NumPy)..."
 sudo apt-get update
-sudo apt-get install -y python3-venv python3-full fswebcam ffmpeg v4l-utils
+sudo apt-get install -y python3-venv python3-full python3-opencv python3-numpy fswebcam ffmpeg v4l-utils
 
 PIGPIO_CANDIDATE="$(apt-cache policy pigpio 2>/dev/null | awk '/Candidate:/ {print $2}')"
 if [[ -n "${PIGPIO_CANDIDATE}" && "${PIGPIO_CANDIDATE}" != "(none)" ]]; then
