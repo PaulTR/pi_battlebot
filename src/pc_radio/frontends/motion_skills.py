@@ -203,10 +203,12 @@ class MotionSkillEngine:
         self._active_waypoints: list[tuple[float, float]] = []
         self._active_keepouts: list[tuple[float, float, float]] = []
 
-        # Brief edge heading persistence (<= 0.8s / 2 pulses)
+        # Brief edge heading persistence (<= 0.8s / 2 pulses) + last drive axis for backtrack hints
         self._last_heading: float | None = None
         self._last_heading_ts: float = 0.0
         self._propagated_pulses: int = 0
+        self._last_drive_sign: float = 1.0  # +1 forward, -1 reverse
+        self._last_drive_dist: float = 0.18
 
     def cancel(self) -> None:
         """Atomically cancel any running skill and immediately stop hardware pulses."""
@@ -277,6 +279,11 @@ class MotionSkillEngine:
         if self._cancel_event.is_set():
             return None, True
         obs, _ = self._pulse_fn(throttle, steering, n_frames)
+        if abs(throttle) >= 0.3:
+            self._last_drive_sign = 1.0 if throttle > 0 else -1.0
+            active_s = max(0.04, n_frames * self.kinematics.frame_s - self.kinematics.t_d_drive)
+            v = self.kinematics.v_fwd_per_s if throttle > 0 else self.kinematics.v_rev_per_s
+            self._last_drive_dist = round(max(0.14, min(0.28, v * active_s)), 2)
         if self._last_heading is not None and abs(steering) >= 0.35:
             pred = self.kinematics.predict_turn_deg(
                 steering, n_frames * self.kinematics.frame_s
@@ -286,6 +293,13 @@ class MotionSkillEngine:
         if self._cancel_event.is_set():
             return obs, True
         return obs, False
+
+    def _backtrack_hint(self) -> str:
+        back_dist = round(-self._last_drive_sign * max(0.15, self._last_drive_dist), 2)
+        return (
+            f"backtrack immediately with move_relative(distance={back_dist:+.2f}) "
+            "to return into camera view"
+        )
 
     def _result_from_obs(
         self,
@@ -299,6 +313,9 @@ class MotionSkillEngine:
         t0: float,
         detail: str = "",
     ) -> SkillResult:
+        if status == "target_lost" and "move_relative" not in detail:
+            prefix = f"{detail}; " if detail else "robot lost from camera view; "
+            detail = f"{prefix}{self._backtrack_hint()}"
         pos = (
             (obs.robot_x, obs.robot_y)
             if (obs is not None and obs.robot_detected and obs.robot_x is not None and obs.robot_y is not None)

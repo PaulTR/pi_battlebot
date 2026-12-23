@@ -240,6 +240,13 @@ def test_move_relative_off_frame_open_loop_backtrack_and_hud_fallback(tmp_path: 
     assert res.pulses_used == 1
     assert sim.pulses[0][0] < 0  # reversed cleanly!
 
+    # target_lost result includes exact signed backtrack suggestion for Gemini
+    sim_lost = _SimCarpetBot(x=0.50, y=0.50, hdg=0.0, robot_visible=False)
+    eng_lost = MotionSkillEngine(sim_lost.observe, sim_lost.pulse, sim_lost.cancel, clock_fn=sim_lost.clock)
+    res_lost = eng_lost.drive_to(0.7, 0.5)
+    assert res_lost.status == "target_lost"
+    assert "move_relative(distance=-" in res_lost.detail
+
     # HUD render returns valid bytes and writes atomic save_path even on hosts without cv2/PIL
     out_hud = tmp_path / "hud.jpg"
     raw = b"\xff\xd8\xff\xe0FAKEJPEG\xff\xd9"

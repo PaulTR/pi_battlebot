@@ -19,8 +19,10 @@ from pc_radio.core.env import load_dotenv
 from pc_radio.frontends.api import CombatRobotController
 from pc_radio.frontends.camera import RawFrame, SnapResult, extract_jpegs_from_buffer
 from pc_radio.frontends.daemon import RadioDaemonServer, send_daemon_command
+from pc_radio.frontends.cli import build_parser
 from pc_radio.frontends.live_driver import (
     _run_live_session_async,
+    build_live_system_instruction,
     build_live_tool_declarations,
     run_live_ai_driver,
 )
@@ -232,9 +234,17 @@ def test_live_tool_declarations_mode1_blocking_vs_mode2_non_blocking() -> None:
     assert by_name_m1["follow_waypoints"] == "BLOCKING"
     assert by_name_m1["stop_robot"] == "NON_BLOCKING"
 
-    # Mode 2 (low): ALL tools MUST be NON_BLOCKING
-    decls_m2 = build_live_tool_declarations(fake_types, thinking_level="low")[0].function_declarations
+    # Mode 2 (default medium / low): ALL tools MUST be NON_BLOCKING
+    decls_m2 = build_live_tool_declarations(fake_types)[0].function_declarations
     assert all(d.behavior == "NON_BLOCKING" for d in decls_m2)
+
+    # CLI default thinking level is medium and prompt explicitly instructs backtracking on lost visuals
+    parsed = build_parser().parse_args(["live-drive", "--goal", "Circle obstacle"])
+    assert parsed.thinking == "medium"
+    prompt = build_live_system_instruction("Circle obstacle")
+    assert "backtrack" in prompt.lower()
+    assert "BOT:LOST" in prompt
+    assert "move_relative" in prompt
 
 
 def test_live_driver_protocol_phase_locked_handoff_cancellation_and_operator_redirect(
@@ -540,7 +550,7 @@ def test_live_driver_mode2_low_thinking_omits_scheduling_and_anti_thrash_guard(
 
     class _FakeLive:
         def connect(self, *, model: str, config: Any) -> _FakeSession:
-            assert config.thinking_config.thinking_level == "low"
+            assert config.thinking_config.thinking_level == "medium"
             return _FakeSession()
 
     class _FakeClient:
@@ -564,7 +574,6 @@ def test_live_driver_mode2_low_thinking_omits_scheduling_and_anti_thrash_guard(
     stats = run_live_ai_driver(
         goal="Drive to point",
         config=cfg,
-        thinking_level="low",
         calibrate=False,
         enable_hud=False,
         client_factory=lambda _k: _FakeClient(),

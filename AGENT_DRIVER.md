@@ -65,14 +65,15 @@ pc-radio skill waypoints --points "0.75,0.65;0.75,0.28;0.30,0.28;0.30,0.65" --ke
 
 ## 3. Gemini Live 1 Pilot (`pc-radio live-drive`)
 
-Streams the `640×480` Visual Grounding HUD at `1.0 FPS` to **`gemini-live-1`** (`v1beta`, Mode 1 `--thinking minimal` + `BLOCKING` skills + `NON_BLOCKING` `stop_robot`, `proactive_video=False`):
+Streams the `640×480` Visual Grounding HUD at `1.0 FPS` to **`gemini-live-1`** (`v1beta`, default `--thinking medium` with background reasoning, `NON_BLOCKING` skills, anti-thrash guard, and `proactive_video=False`):
 ```bash
 source ~/pc-radio/.venv/bin/activate
 pc-radio live-drive \
   --goal "Drive the black robot (yellow tape marks its FRONT) in a smooth 360-degree circle around the blue hexapod without colliding or leaving the frame."
 ```
+* If the robot leaves camera view (`target_lost` / `BOT:LOST`), the system prompt and skill result automatically instruct Gemini to backtrack its recent steps via `move_relative` until the robot returns to the HUD.
 * Type live operator redirects + `Enter` anytime in SSH (e.g., `tighter circle`, `reverse direction`, `park at top-left`, or `stop`)—`live-drive` preempts the active skill cleanly and hands Gemini a fresh settled HUD frame.
-* Pass `--thinking low` for opt-in Mode 2 background reasoning (`NON_BLOCKING` tools with anti-thrash guard), or `--marker-color none` for markerless driving.
+* Pass `--thinking minimal` for lowest-latency Mode 1 (`BLOCKING` skills), or `--marker-color none` for markerless driving.
 
 ---
 

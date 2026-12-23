@@ -256,13 +256,13 @@ Activate `.venv` in Terminal 2 (`source ~/pc-radio/.venv/bin/activate`) and veri
 
 ### D. Launch Gemini Live 1 Pilot (`pc-radio live-drive`)
 
-Streams the `640×480` Visual Grounding HUD at `1.0 FPS` over WebSocket to **`gemini-live-1`** (`v1beta`). By default it runs **Mode 1** (`--thinking minimal`, `BLOCKING` motion skills + `NON_BLOCKING` `stop_robot`, `proactive_video=False`) with phase-locked settled HUD handoffs and race-free live operator steering (type nudges like `tighter circle`, `reverse direction`, or `stop` + Enter right in SSH while driving):
+Streams the `640×480` Visual Grounding HUD at `1.0 FPS` over WebSocket to **`gemini-live-1`** (`v1beta`). By default it runs **`--thinking medium`** (`NON_BLOCKING` motion skills with background reasoning, anti-thrash guard, and `proactive_video=False`) with phase-locked settled HUD handoffs, automatic off-frame backtracking guidance if visuals on the robot are lost, and live operator steering (type nudges like `tighter circle`, `reverse direction`, or `stop` + Enter right in SSH while driving):
 
 ```bash
 pc-radio live-drive \
   --goal "Drive the black robot (yellow tape marks its FRONT) in a smooth 360-degree circle around the blue hexapod without colliding or leaving the frame."
 ```
-*(Useful flags: `--thinking minimal|low`, `--fps 1.0`, `--max-seconds 0` [unlimited], `--marker-color yellow|orange|green|none`, `--obstacle-color none|blue`, `--no-calibrate`, `--no-hud`.)*
+*(Useful flags: `--thinking minimal|low|medium|high`, `--fps 1.0`, `--max-seconds 0` [unlimited], `--marker-color yellow|orange|green|none`, `--obstacle-color none|blue`, `--no-calibrate`, `--no-hud`.)*
 
 ### E. Interactive Agentic CLI (`agy`)
 

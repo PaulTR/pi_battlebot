@@ -741,9 +741,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_live.add_argument(
         "--thinking",
-        choices=("minimal", "low"),
-        default="minimal",
-        help="minimal = Mode 1 (BLOCKING skills, lowest latency); low = Mode 2 (NON_BLOCKING reasoning)",
+        choices=("minimal", "low", "medium", "high"),
+        default="medium",
+        help="Gemini Live thinking level (default: medium = background reasoning + NON_BLOCKING skills; minimal = lowest-latency BLOCKING)",
     )
     p_live.add_argument("--marker-color", choices=MARKER_CHOICES, default="yellow")
     p_live.add_argument("--obstacle-color", choices=OBSTACLE_CHOICES, default="none")

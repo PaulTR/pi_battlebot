@@ -52,7 +52,7 @@ def _is_reasoning_mode(thinking_level: str) -> bool:
 
 
 def build_live_tool_declarations(
-    types_mod: Any, *, thinking_level: str = "minimal"
+    types_mod: Any, *, thinking_level: str = "medium"
 ) -> list[Any]:
     """Build task-agnostic motion skill declarations compliant with `minimal` or `low` thinking."""
     skill_behavior = "NON_BLOCKING" if _is_reasoning_mode(thinking_level) else "BLOCKING"
@@ -276,7 +276,12 @@ def build_live_system_instruction(
         "   - `reached`: proceed to the next phase of the mission.\n"
         "   - `partial_timeout`: check `waypoints_completed` and the current HUD frame, then issue the next 2-4 waypoints.\n"
         "   - `blocked` or `edge_limit`: pick a wider intermediate waypoint with more clearance or back up with `move_relative(distance=-0.12)`.\n"
-        "   - `target_lost`: do NOT give up immediately; use `move_relative` (e.g. `-0.15`) to backtrack into camera view.\n"
+        "   - `target_lost` (or HUD shows `BOT:LOST` / robot leaves frame): DO NOT give up or call `task_complete`! "
+        "Immediately backtrack your recent steps to bring the robot back into camera view:\n"
+        "       * Follow any `move_relative(distance=...)` backtrack suggestion in the skill `detail`, OR invert your last movement "
+        "(call `move_relative(distance=-0.18)` if you drove forward out of view, or `move_relative(distance=+0.18)` if you reversed out of view).\n"
+        "       * Repeat backtracking steps (up to 3-4 times, optionally undoing your last `turn_by` with the opposite angle if you turned before exiting) "
+        "until the robot is visibly back inside the HUD safe box, then re-center and resume the mission.\n"
         "   - `heading_unknown`: use `turn_by` or `move_relative` (or `drive_to` which bootstraps heading).\n"
         "5. Keep spoken commentary ultra-short (3-6 words) so actions stay crisp.\n"
         "6. Always obey any live operator instructions immediately.\n"
@@ -351,7 +356,7 @@ async def _run_live_session_async(
     socket_path: Path = DEFAULT_SOCKET_PATH,
     video_fps: float = 1.0,
     max_duration_s: float = 0.0,  # 0 = run until task_complete (or Ctrl-C / 'stop')
-    thinking_level: str = "minimal",
+    thinking_level: str = "medium",
     calibrate: bool = True,
     enable_hud: bool = True,
     hud_path: Path | None = DEFAULT_HUD_PATH,
@@ -922,7 +927,7 @@ def run_live_ai_driver(
     socket_path: Path = DEFAULT_SOCKET_PATH,
     video_fps: float = 1.0,
     max_duration_s: float = 0.0,
-    thinking_level: str = "minimal",
+    thinking_level: str = "medium",
     calibrate: bool = True,
     enable_hud: bool = True,
     hud_path: Path | None = DEFAULT_HUD_PATH,
